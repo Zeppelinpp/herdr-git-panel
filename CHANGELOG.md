@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.7.7] - 2026-12-01
+
+### Fixed
+
+- Paste selected diff line ranges into agents from the diff popup. After pasting from either diff view, focus the agent pane and close the popup if it is open. If focusing fails, report that the text was pasted and leave the diff open.
+
 ## [0.7.6] - 2026-11-18
 
 ### Changed
