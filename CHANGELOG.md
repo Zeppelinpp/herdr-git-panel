@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Open the Git panel at 30% of the pane it splits by default. Set `panel_ratio` to change the share or use `0.5` to keep an even split.
+
 ## [0.7.7] - 2026-12-01
 
 ### Fixed

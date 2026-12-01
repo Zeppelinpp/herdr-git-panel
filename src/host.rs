@@ -22,6 +22,7 @@ pub fn toggle_command() -> String {
 #[serde(default)]
 pub struct Config {
     pub direction: String,
+    pub panel_ratio: f64,
     pub push_key: String,
     pub history_limit: usize,
     pub auto_refresh: bool,
@@ -32,6 +33,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             direction: "right".into(),
+            panel_ratio: 0.3,
             push_key: "ctrl+p".into(),
             history_limit: 150,
             auto_refresh: true,
@@ -53,6 +55,9 @@ impl Config {
         }
         if !matches!(cfg.direction.as_str(), "right" | "down") {
             bail!("direction must be right or down (supported by Herdr)");
+        }
+        if !(0.1..=0.9).contains(&cfg.panel_ratio) {
+            bail!("panel_ratio must be between 0.1 and 0.9 inclusive");
         }
         Ok(cfg)
     }
@@ -434,7 +439,7 @@ fn open_panel(pane: &str, cwd: &str, focus: bool) -> Result<()> {
     let repo = Repo::discover(cwd)?;
     let config = Config::load()?;
     let focus = if focus { "--focus" } else { "--no-focus" };
-    cli(&[
+    let opened = cli(&[
         "plugin",
         "pane",
         "open",
@@ -455,6 +460,37 @@ fn open_panel(pane: &str, cwd: &str, focus: bool) -> Result<()> {
         "--env",
         &format!("GIT_PANEL_SOURCE_PANE={pane}"),
         focus,
+    ])?;
+    resize_panel(pane, &opened, &config)
+        .context("Git panel opened, but could not set its split ratio")
+}
+
+fn resize_panel(source_pane: &str, opened: &Value, config: &Config) -> Result<()> {
+    // Herdr opens plugin splits at 50:50. Resize from the pane whose edge faces
+    // the new divider so Herdr does not select an outer split on the same axis.
+    let delta = 0.5 - config.panel_ratio;
+    let (pane, direction) = if delta > 0.0 {
+        (source_pane, config.direction.as_str())
+    } else if delta < 0.0 {
+        let panel_pane = field(&opened["plugin_pane"]["pane"], "pane_id")?;
+        let direction = if config.direction == "right" {
+            "left"
+        } else {
+            "up"
+        };
+        (panel_pane, direction)
+    } else {
+        return Ok(());
+    };
+    cli(&[
+        "pane",
+        "resize",
+        "--pane",
+        pane,
+        "--direction",
+        direction,
+        "--amount",
+        &delta.abs().to_string(),
     ])?;
     Ok(())
 }
