@@ -1,4 +1,4 @@
-use herdr_git_panel::host::{available_agents, send_selection};
+use herdr_git_panel::host::{available_agents, send_selection, SelectionDelivery};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -69,7 +69,7 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
             let pane = request["params"]["pane_id"].as_str().unwrap();
             let reads = process_reads.entry(pane.to_string()).or_default();
             *reads += 1;
-            let process = if pane == "w1:suspended"
+            let process = if matches!(pane, "w1:suspended" | "w1:plugin")
                 || (mode == "background" && pane == "w1:codex" && *reads > 1)
             {
                 json!({"name":"zsh","argv0":"zsh","argv":["zsh","-c","echo codex"]})
@@ -88,15 +88,21 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
             return json!({"error":{"code":"write_failed","message":"write failed"}});
         }
         "pane.send_text" => json!({"type":"pane_text_sent"}),
+        "pane.focus" if mode == "focus_failed" => {
+            return json!({"error":{"code":"pane_not_found","message":"Pane closed"}});
+        }
+        "pane.focus" => json!({"type":"pane_info","pane":{"pane_id":"w1:codex"}}),
         _ => panic!("Unexpected Herdr request: {request}"),
     };
     json!({"result": result})
 }
 
 #[test]
-fn delivery_uses_ready_workspace_agents_and_revalidates_before_pasting() {
+fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
     for mode in [
         "success",
+        "popup",
+        "focus_failed",
         "replaced",
         "revision",
         "closed",
@@ -142,15 +148,24 @@ fn delivery_uses_ready_workspace_agents_and_revalidates_before_pasting() {
                 }
             }
         });
-        let output = Command::new(std::env::current_exe().unwrap())
+        let mut probe = Command::new(std::env::current_exe().unwrap());
+        probe
             .args(["--exact", "agent_delivery_probe", "--nocapture"])
             .env("HERDR_TEST_DELIVERY_MODE", mode)
             .env("HERDR_ENV", if mode == "outside" { "0" } else { "1" })
-            .env("HERDR_WORKSPACE_ID", "w1")
-            .env("HERDR_PANE_ID", "w1:plugin")
-            .env("HERDR_SOCKET_PATH", &socket)
-            .output()
-            .unwrap();
+            .env("HERDR_SOCKET_PATH", &socket);
+        if mode == "popup" {
+            probe
+                .env_remove("HERDR_WORKSPACE_ID")
+                .env_remove("HERDR_PANE_ID")
+                .env("HERDR_PLUGIN_ENTRYPOINT_ID", "diff")
+                .env("HERDR_PLUGIN_CONTEXT_JSON", r#"{"workspace_id":"w1"}"#);
+        } else {
+            probe
+                .env("HERDR_WORKSPACE_ID", "w1")
+                .env("HERDR_PANE_ID", "w1:plugin");
+        }
+        let output = probe.output().unwrap();
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         assert!(
@@ -160,22 +175,37 @@ fn delivery_uses_ready_workspace_agents_and_revalidates_before_pasting() {
             String::from_utf8_lossy(&output.stderr)
         );
         let requests = recorded.lock().unwrap();
-        let sends: Vec<_> = requests
+        let writes: Vec<_> = requests
             .iter()
-            .filter(|request| request["method"] == "pane.send_text")
+            .filter(|request| {
+                matches!(
+                    request["method"].as_str(),
+                    Some("pane.send_text" | "pane.focus")
+                )
+            })
+            .map(|request| {
+                (
+                    request["method"].as_str().unwrap(),
+                    request["params"].clone(),
+                )
+            })
             .collect();
-        if matches!(mode, "success" | "uncertain") {
-            assert_eq!(sends.len(), 1, "{mode}: no automatic retries");
-            assert_eq!(
-                sends[0]["params"],
-                json!({"pane_id":"w1:codex", "text": payload()})
-            );
-        } else {
-            assert!(sends.is_empty(), "{mode}: unexpected delivery");
+        let paste = (
+            "pane.send_text",
+            json!({"pane_id":"w1:codex", "text": payload()}),
+        );
+        match mode {
+            "success" | "popup" | "focus_failed" => assert_eq!(
+                writes,
+                [paste, ("pane.focus", json!({"pane_id":"w1:codex"}))],
+                "{mode}"
+            ),
+            "uncertain" => assert_eq!(writes, [paste]),
+            _ => assert!(writes.is_empty(), "{mode}: unexpected delivery or focus"),
         }
         assert!(!requests.iter().any(|request| matches!(
             request["method"].as_str(),
-            Some("pane.send_keys" | "agent.prompt" | "pane.focus" | "agent.focus")
+            Some("pane.send_keys" | "agent.send_keys" | "agent.prompt" | "pane.send_input")
         )));
         if mode == "outside" {
             assert!(requests.is_empty());
@@ -220,8 +250,13 @@ fn agent_delivery_probe() {
         _ => payload(),
     };
     let result = send_selection(target, text);
-    if mode == "success" {
-        result.unwrap();
+    if matches!(mode.as_str(), "success" | "popup") {
+        assert!(matches!(result.unwrap(), SelectionDelivery::Focused));
+    } else if mode == "focus_failed" {
+        let SelectionDelivery::FocusFailed(error) = result.unwrap() else {
+            panic!("expected a confirmed paste with a focus error");
+        };
+        assert!(error.to_string().contains("Pane closed"));
     } else {
         let error = format!("{:#}", result.unwrap_err());
         match mode.as_str() {

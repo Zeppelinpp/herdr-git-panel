@@ -123,18 +123,22 @@ pub struct AgentPane {
     pub(crate) revision: u64,
 }
 
-fn agent_context() -> Result<(String, String)> {
+fn agent_context() -> Result<(String, Option<String>)> {
     if env::var("HERDR_ENV").as_deref() != Ok("1") {
         bail!("Sending a selection requires a Herdr-managed pane");
     }
+    if env::var("HERDR_SOCKET_PATH").unwrap_or_default().is_empty() {
+        bail!("Incomplete Herdr context; reopen the Git panel inside Herdr");
+    }
+    let pane = env::var("HERDR_PANE_ID").ok().filter(|id| !id.is_empty());
+    if pane.is_none() && env::var("HERDR_PLUGIN_ENTRYPOINT_ID").as_deref() == Ok("diff") {
+        // Herdr popups have no pane ID. Use the workspace captured at launch.
+        let context: Value = serde_json::from_str(&env::var("HERDR_PLUGIN_CONTEXT_JSON")?)?;
+        return Ok((field(&context, "workspace_id")?.to_owned(), None));
+    }
     let workspace = env::var("HERDR_WORKSPACE_ID")
         .context("No Herdr workspace context; reopen the Git panel inside Herdr")?;
-    let pane = env::var("HERDR_PANE_ID")
-        .context("No Herdr pane context; reopen the Git panel inside Herdr")?;
-    if workspace.is_empty()
-        || pane.is_empty()
-        || env::var("HERDR_SOCKET_PATH").unwrap_or_default().is_empty()
-    {
+    if workspace.is_empty() || pane.is_none() {
         bail!("Incomplete Herdr context; reopen the Git panel inside Herdr");
     }
     Ok((workspace, pane))
@@ -269,7 +273,7 @@ pub fn available_agents() -> Result<Vec<AgentPane>> {
             continue;
         };
         if target.workspace_id == workspace
-            && target.pane_id != own_pane
+            && own_pane.as_deref() != Some(target.pane_id.as_str())
             && foreground_agent(&target).unwrap_or(false)
         {
             targets.push(target);
@@ -279,9 +283,14 @@ pub fn available_agents() -> Result<Vec<AgentPane>> {
     Ok(targets)
 }
 
-/// Paste into a revalidated agent's existing input. Submission remains a user
-/// action in that pane; this function never sends keys, focuses or clears it.
-pub fn send_selection(target: &AgentPane, text: &str) -> Result<()> {
+#[derive(Debug)]
+pub enum SelectionDelivery {
+    Focused,
+    FocusFailed(anyhow::Error),
+}
+
+/// Paste into a revalidated agent's draft, then focus the pane for editing.
+pub fn send_selection(target: &AgentPane, text: &str) -> Result<SelectionDelivery> {
     let (workspace, own_pane) = agent_context()?;
     if text.len() > 128 * 1024 {
         bail!("Selection exceeds the 128 KiB delivery limit; select fewer lines");
@@ -293,7 +302,7 @@ pub fn send_selection(target: &AgentPane, text: &str) -> Result<()> {
     {
         bail!("Selection is empty or contains unsupported control characters");
     }
-    if target.workspace_id != workspace || target.pane_id == own_pane {
+    if target.workspace_id != workspace || own_pane.as_deref() == Some(target.pane_id.as_str()) {
         bail!("The target is outside this workspace or is the current pane");
     }
     let result = rpc("agent.get", json!({"target": target.pane_id}))
@@ -320,7 +329,12 @@ pub fn send_selection(target: &AgentPane, text: &str) -> Result<()> {
     .context(
         "Delivery failed and may have reached the target; inspect its input before retrying",
     )?;
-    Ok(())
+    Ok(
+        match rpc("pane.focus", json!({"pane_id": target.pane_id})) {
+            Ok(_) => SelectionDelivery::Focused,
+            Err(error) => SelectionDelivery::FocusFailed(error),
+        },
+    )
 }
 fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value

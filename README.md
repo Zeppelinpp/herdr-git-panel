@@ -92,7 +92,8 @@ In either diff view, press `v` and move with arrows or `j` / `k` to select sourc
 for an agent. Shift-click can also extend that range when the terminal forwards it.
 Press `p` to choose an idle or done
 agent in the current workspace, then `Enter` or **Send** to paste the selection
-into its input as `/absolute/path/to/file.rs:L12-L18`. The first and last selected
+into its input as `/absolute/path/to/file.rs:L12-L18`. On success, the diff popup
+closes if open and focus moves to the agent pane. The first and last selected
 lines on the new side set the range. Deleted rows and fold markers are skipped
 when finding the endpoints. A selection needs at least one added or context line.
 Review or edit the location there and press Enter to submit. Escape first cancels

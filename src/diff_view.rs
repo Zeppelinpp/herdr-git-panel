@@ -2,7 +2,7 @@
 use crate::{
     diff::{Document, ExpandResult, PreparedContext},
     git::DiffSource,
-    host::DiffData,
+    host::{DiffData, SelectionDelivery},
     review::{Delivery, Progress},
     theme::NAVIGATION,
 };
@@ -72,6 +72,7 @@ pub(crate) struct Viewer {
     patch_identity: (usize, u64),
     selection: Option<usize>,
     delivery: Option<Delivery>,
+    agent_focused: bool,
 }
 
 impl Viewer {
@@ -91,6 +92,7 @@ impl Viewer {
             wake,
             selection: None,
             delivery: None,
+            agent_focused: false,
         }
     }
 
@@ -229,10 +231,18 @@ impl Viewer {
             .map(Delivery::poll)
             .unwrap_or(Progress::Idle);
         let changed = !matches!(progress, Progress::Idle);
-        if let Progress::Sent(label) = progress {
+        if let Progress::Sent(label, outcome) = progress {
             self.delivery = None;
             self.selection = None;
-            self.status = format!("Pasted to {label}. Submit with Enter in that pane.");
+            self.status = match outcome {
+                SelectionDelivery::Focused => {
+                    self.agent_focused = true;
+                    format!("Pasted to {label}. Submit with Enter in that pane.")
+                }
+                SelectionDelivery::FocusFailed(error) => {
+                    format!("Pasted to {label}. Switch panes manually. Focus error: {error}")
+                }
+            };
         }
         // Keep the selected snapshot stable while choosing or addressing an
         // agent. Queued context results attach once the review is finished.
@@ -291,6 +301,10 @@ impl Viewer {
             self.status = notice;
         }
         true
+    }
+
+    pub(crate) fn take_agent_focus(&mut self) -> bool {
+        std::mem::take(&mut self.agent_focused)
     }
 
     fn failed(&mut self, message: String) {

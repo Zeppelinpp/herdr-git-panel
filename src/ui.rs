@@ -2500,6 +2500,10 @@ pub fn run_diff(data: DiffData) -> Result<()> {
     loop {
         if !selection.active() {
             dirty |= viewer.poll();
+            if viewer.take_agent_focus() {
+                // The popup is modal. Exiting exposes the newly focused pane.
+                break;
+            }
         }
         if dirty {
             terminal.draw(|frame| {

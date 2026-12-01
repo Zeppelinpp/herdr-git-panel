@@ -1,6 +1,6 @@
 //! Target selection and asynchronous delivery of one immutable diff selection.
 use crate::{
-    host::{self, AgentPane},
+    host::{self, AgentPane, SelectionDelivery},
     theme::NAVIGATION,
 };
 use anyhow::Result;
@@ -18,13 +18,13 @@ use std::{
 
 enum Update {
     Targets(Vec<AgentPane>),
-    Sent(String),
+    Sent(String, SelectionDelivery),
 }
 
 pub(crate) enum Progress {
     Idle,
     Changed,
-    Sent(String),
+    Sent(String, SelectionDelivery),
 }
 
 pub(crate) struct Delivery {
@@ -102,11 +102,9 @@ impl Delivery {
         self.sending = true;
         self.error.clear();
         self.spawn(move || {
-            host::send_selection(&target, &text)?;
-            Ok(Update::Sent(format!(
-                "{} ({})",
-                target.name, target.pane_id
-            )))
+            let outcome = host::send_selection(&target, &text)?;
+            let label = format!("{} ({})", target.name, target.pane_id);
+            Ok(Update::Sent(label, outcome))
         });
     }
 
@@ -129,7 +127,7 @@ impl Delivery {
                 self.targets = targets;
                 self.selected = self.selected.min(self.targets.len().saturating_sub(1));
             }
-            Ok(Update::Sent(label)) => return Progress::Sent(label),
+            Ok(Update::Sent(label, outcome)) => return Progress::Sent(label, outcome),
             Err(error) => {
                 self.error = format!("{error:#}");
                 self.retry_required |= was_sending;
