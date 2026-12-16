@@ -335,7 +335,7 @@ Create or edit `config.json`, then close and reopen the panel. A complete exampl
 | `direction` | `right` | Split direction relative to the invoking pane: `right` or `down`. Takes effect when the panel is reopened. Herdr does not currently support `left` or `up`. |
 | `panel_ratio` | `0.3` | Fraction of the invoking pane's width (`right`) or height (`down`) assigned to the Git panel when it opens. Accepts `0.1` to `0.9` inclusive; use `0.5` for an even split. Applies to the toggle shortcut and worktree auto-open. |
 | `diff_mode` | `unified` | Initial layout for inline and popup diffs: `unified` or `side-by-side`. |
-| `push_key` | `ctrl+p` | Shortcut that opens push confirmation. |
+| `push_key` | `ctrl+p` | Opens push confirmation. Use one key (a character, `space`, `enter` or a function key) with optional `ctrl`, `alt`, `shift` or `super` modifiers, e.g. `alt+f8`. Invalid bindings are ignored. |
 | `history_limit` | `150` | Commits loaded initially and per “Load older commits” action. Must be greater than zero. |
 | `auto_refresh` | `true` | Automatically refresh local changes. Set to `false` to refresh manually with `Ctrl+R`. |
 | `default_remote` | `origin` | MR / PR form fallback when the comparison has no push destination. |

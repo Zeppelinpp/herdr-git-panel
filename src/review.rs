@@ -142,16 +142,19 @@ impl Delivery {
         if self.sending {
             return false;
         }
-        match key.code {
+        let Some(code) = crate::keys::navigation_key(key) else {
+            return false;
+        };
+        match code {
             KeyCode::Esc | KeyCode::Char('q') => return true,
             KeyCode::Char('r') => self.discover(),
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down => {
                 self.selected = self
                     .selected
                     .saturating_add(1)
                     .min(self.targets.len().saturating_sub(1))
             }
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Home => self.selected = 0,
             KeyCode::End => self.selected = self.targets.len().saturating_sub(1),
             KeyCode::Enter => self.send(),

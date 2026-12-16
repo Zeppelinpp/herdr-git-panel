@@ -6,6 +6,7 @@ pub mod git;
 pub mod graph;
 mod history;
 pub mod host;
+mod keys;
 mod preview;
 mod review;
 pub mod theme;

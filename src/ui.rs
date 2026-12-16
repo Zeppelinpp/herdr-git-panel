@@ -1,5 +1,7 @@
 mod requests;
 
+pub use crate::keys::key_matches;
+
 use crate::{
     git::{matching_branches, ChangeKind, DiscardPlan, FileStat, Mr, Repo, Snapshot},
     history::{Action as HistoryAction, History, Identity as GraphSelection, RowHit},
@@ -7,7 +9,7 @@ use crate::{
     preview::browser::Browser,
     preview::{Preview, Request as PreviewRequest, ReviewFile, MIN_HEIGHT as MIN_PREVIEW_HEIGHT},
     text_selection::{self, MouseAction, TextSelection},
-    theme::{Theme, INPUT_CURSOR, NAVIGATION},
+    theme::{shortcut_hint, Theme, INPUT_CURSOR, NAVIGATION},
     watch::{Changes, RepoWatch},
 };
 use anyhow::{bail, Result};
@@ -118,6 +120,26 @@ pub enum Focus {
     More,
     Link,
 }
+impl Focus {
+    fn is_editor(self) -> bool {
+        matches!(self, Self::Title | Self::Description)
+    }
+
+    fn is_preview_source(self) -> bool {
+        matches!(self, Self::WorkingFiles | Self::BranchFiles | Self::Graph)
+    }
+
+    fn popup_keys(self) -> &'static [&'static str] {
+        match self {
+            focus if focus.is_editor() => &[],
+            focus if focus.is_preview_source() => &["z", "Shift+Enter", "o"],
+            _ => &["z", "Shift+Enter"],
+        }
+    }
+}
+
+const COMMIT_KEY: &str = "Ctrl+S";
+const REFRESH_KEY: &str = "Ctrl+R";
 const FOCI: [Focus; 14] = [
     Focus::Base,
     Focus::Title,
@@ -365,30 +387,6 @@ fn move_list(state: &mut ListState, count: usize, delta: isize) {
         .saturating_add_signed(delta)
         .min(count - 1);
     state.select(Some(i));
-}
-pub fn key_matches(event: KeyEvent, binding: &str) -> bool {
-    let mut mods = KeyModifiers::empty();
-    let mut code = None;
-    for token in binding.to_lowercase().split('+') {
-        match token {
-            "ctrl" | "control" => mods |= KeyModifiers::CONTROL,
-            "alt" => mods |= KeyModifiers::ALT,
-            "shift" => mods |= KeyModifiers::SHIFT,
-            "cmd" | "super" => mods |= KeyModifiers::SUPER,
-            "enter" => code = Some(KeyCode::Enter),
-            "space" => code = Some(KeyCode::Char(' ')),
-            "" => return false,
-            key if key.len() == 1 => code = key.chars().next().map(KeyCode::Char),
-            key if key.starts_with('f') => code = key[1..].parse().ok().map(KeyCode::F),
-            _ => return false,
-        }
-    }
-    let actual = if let KeyCode::Char(c) = event.code {
-        KeyCode::Char(c.to_ascii_lowercase())
-    } else {
-        event.code
-    };
-    code == Some(actual) && event.modifiers == mods
 }
 impl Panel {
     pub fn new(repo: Repo, cfg: Config) -> Self {
@@ -909,13 +907,7 @@ impl Panel {
                 continue;
             }
             self.focus = focus;
-            if matches!(
-                focus,
-                Focus::WorkingFiles | Focus::BranchFiles | Focus::Graph
-            ) {
-                self.preview_origin = focus;
-                self.sync_preview();
-            }
+            self.sync_focused_preview();
             break;
         }
     }
@@ -1203,10 +1195,11 @@ impl Panel {
             ),
             _ => (),
         }
-        if matches!(
-            self.focus,
-            Focus::WorkingFiles | Focus::BranchFiles | Focus::Graph
-        ) {
+        self.sync_focused_preview();
+    }
+
+    fn sync_focused_preview(&mut self) {
+        if self.focus.is_preview_source() {
             self.preview_origin = self.focus;
             self.sync_preview();
         }
@@ -1228,7 +1221,7 @@ impl Panel {
                 break;
             };
             let focus = FOCI[index];
-            if matches!(focus, Focus::Title | Focus::Description) || !self.can_focus(focus) {
+            if focus.is_editor() || !self.can_focus(focus) {
                 continue;
             }
             self.focus = focus;
@@ -1256,13 +1249,7 @@ impl Panel {
                 Focus::Diff => self.preview.enter_navigation_edge(forward),
                 _ => (),
             }
-            if matches!(
-                focus,
-                Focus::WorkingFiles | Focus::BranchFiles | Focus::Graph
-            ) {
-                self.preview_origin = focus;
-                self.sync_preview();
-            }
+            self.sync_focused_preview();
             break;
         }
     }
@@ -1311,46 +1298,43 @@ impl Panel {
             }
             return Ok(false);
         }
+        let navigation = crate::keys::navigation_key(key);
         if self.page == Page::Requests {
             let overlay = self
                 .requests
                 .as_ref()
                 .is_some_and(requests::Manager::has_overlay);
-            if !overlay && (key_matches(key, "1") || key_matches(key, "m")) {
+            if !overlay && matches!(navigation, Some(KeyCode::Char('1' | 'm'))) {
                 self.switch_page(Page::Commit);
             } else if let Some(manager) = &mut self.requests {
                 if manager.key(key) {
                     self.switch_page(Page::Commit);
                 }
-            } else if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+            } else if matches!(navigation, Some(KeyCode::Esc | KeyCode::Char('q'))) {
                 self.switch_page(Page::Commit);
-            } else if key_matches(key, "r") {
+            } else if navigation == Some(KeyCode::Char('r')) {
                 self.refresh();
             }
             return Ok(false);
         }
         if self.focus == Focus::Diff
             && (self.preview.captures_input()
-                || matches!(key.code, KeyCode::Esc | KeyCode::Char('q')))
+                || matches!(navigation, Some(KeyCode::Esc | KeyCode::Char('q'))))
         {
             if self.preview.key(key) {
                 self.leave_preview();
             }
             return Ok(false);
         }
-        if key.code == KeyCode::Esc || key_matches(key, "ctrl+c") {
+        if navigation == Some(KeyCode::Esc) || key_matches(key, "ctrl+c") {
             if self.busy() {
                 self.message = "Wait for the active operation to finish before closing".into();
                 return Ok(false);
             }
             return Ok(true);
         }
-        if key.code == KeyCode::Tab {
-            self.change_focus(false);
-            return Ok(false);
-        }
-        if key.code == KeyCode::BackTab {
-            self.change_focus(true);
+        if matches!(navigation, Some(KeyCode::Tab | KeyCode::BackTab)) {
+            self.change_focus(navigation == Some(KeyCode::BackTab));
             return Ok(false);
         }
         if key_matches(key, &self.cfg.push_key) {
@@ -1358,50 +1342,44 @@ impl Panel {
             self.activate()?;
             return Ok(false);
         }
-        if key_matches(key, "ctrl+r") {
+        if key_matches(key, REFRESH_KEY) {
             if let Some(manager) = &mut self.requests {
                 manager.refresh_branch();
             }
             self.refresh();
             return Ok(false);
         }
-        if key_matches(key, "ctrl+s") {
+        if key_matches(key, COMMIT_KEY) {
             self.focus = Focus::Commit;
             self.activate()?;
             return Ok(false);
         }
-        if !matches!(self.focus, Focus::Title | Focus::Description)
-            && (key_matches(key, "m") || key_matches(key, "2"))
-        {
+        if !self.focus.is_editor() && matches!(navigation, Some(KeyCode::Char('m' | '2'))) {
             self.switch_page(Page::Requests);
             return Ok(false);
         }
-        let file_list = matches!(
-            self.focus,
-            Focus::WorkingFiles | Focus::BranchFiles | Focus::Graph
-        );
-        if !matches!(self.focus, Focus::Title | Focus::Description)
-            && (key_matches(key, "z")
-                || key_matches(key, "shift+enter")
-                || (file_list && key_matches(key, "o")))
+        if self
+            .focus
+            .popup_keys()
+            .iter()
+            .any(|binding| key_matches(key, binding))
         {
-            if file_list {
-                self.preview_origin = self.focus;
-                self.sync_preview();
-            }
+            self.sync_focused_preview();
             if let Some(request) = self.preview.request() {
                 self.open_diff(request);
             }
             return Ok(false);
         }
         if self.focus == Focus::Diff {
-            let forward = match key.code {
-                KeyCode::Char('j') | KeyCode::Down => Some(true),
-                KeyCode::Char('k') | KeyCode::Up => Some(false),
+            let forward = match navigation {
+                Some(KeyCode::Down) => Some(true),
+                Some(KeyCode::Up) => Some(false),
                 _ => None,
             };
-            if forward.is_some_and(|forward| self.preview.at_navigation_edge(forward)) {
-                self.jump_navigation_focus(forward.unwrap());
+            if let Some(forward) =
+                forward.filter(|&forward| self.preview.at_navigation_edge(forward))
+            {
+                self.jump_navigation_focus(forward);
             } else if self.preview.key(key) {
                 self.leave_preview();
             }
@@ -1410,14 +1388,14 @@ impl Panel {
         if self.busy() && !self.background_refresh && !self.file_action_running {
             return Ok(false);
         }
-        if self.focus == Focus::WorkingFiles && key.modifiers.is_empty() {
+        if self.focus == Focus::WorkingFiles {
             if let Some((kind, path)) = self.working_key() {
-                match key.code {
-                    KeyCode::Char(' ') => {
+                match navigation {
+                    Some(KeyCode::Char(' ')) => {
                         self.run_file_action(FileAction::ToggleStage(kind, path));
                         return Ok(false);
                     }
-                    KeyCode::Char('d') => {
+                    Some(KeyCode::Char('d')) => {
                         self.run_file_action(FileAction::PrepareDiscard(path));
                         return Ok(false);
                     }
@@ -1432,12 +1410,12 @@ impl Panel {
             Focus::Description => {
                 self.description.input(key);
             }
-            _ => match key.code {
-                KeyCode::Enter | KeyCode::Char(' ') => self.activate()?,
-                KeyCode::Down | KeyCode::Char('j') => self.navigate_across(1),
-                KeyCode::Up | KeyCode::Char('k') => self.navigate_across(-1),
-                KeyCode::PageDown => self.navigate(8),
-                KeyCode::PageUp => self.navigate(-8),
+            _ => match navigation {
+                Some(KeyCode::Enter | KeyCode::Char(' ')) => self.activate()?,
+                Some(KeyCode::Down) => self.navigate_across(1),
+                Some(KeyCode::Up) => self.navigate_across(-1),
+                Some(KeyCode::PageDown) => self.navigate(8),
+                Some(KeyCode::PageUp) => self.navigate(-8),
                 _ => (),
             },
         }
@@ -1665,22 +1643,8 @@ impl Panel {
                         return Ok(());
                     }
                     self.focus = focus;
-                    if matches!(
-                        focus,
-                        Focus::WorkingFiles | Focus::BranchFiles | Focus::Graph
-                    ) {
-                        self.preview_origin = focus;
-                        self.sync_preview();
-                    }
-                    if !matches!(
-                        focus,
-                        Focus::Title
-                            | Focus::Description
-                            | Focus::Graph
-                            | Focus::BranchFiles
-                            | Focus::WorkingFiles
-                            | Focus::Diff
-                    ) {
+                    self.sync_focused_preview();
+                    if !focus.is_editor() && !focus.is_preview_source() && focus != Focus::Diff {
                         self.activate()?;
                     }
                 }
@@ -2036,15 +2000,36 @@ impl Panel {
             outer[5],
         );
         self.render_history(frame, outer[6]);
-        let hint = if self.focus == Focus::WorkingFiles {
-            "Space stage/unstage  d discard  j/k move  Tab jump  Enter diff".to_string()
-        } else {
-            format!(
-                "j/k move  Tab jump  Enter activate  ^R refresh  {} push  Esc close",
-                self.cfg.push_key
-            )
-        };
-        footer(frame, outer[7], &hint);
+        footer(frame, outer[7], &self.commit_hint(outer[7].width));
+    }
+
+    fn commit_hint(&self, width: u16) -> String {
+        if self.focus == Focus::WorkingFiles {
+            return shortcut_hint(
+                &[
+                    "Space stage/unstage",
+                    "d discard",
+                    "j/k move",
+                    "Tab jump",
+                    "Enter diff",
+                ],
+                width,
+            );
+        }
+        let commit = format!("{COMMIT_KEY} commit");
+        let refresh = format!("{REFRESH_KEY} refresh");
+        let push = format!("{} push", self.cfg.push_key);
+        let mut hints = vec![commit.as_str()];
+        if crate::keys::parse_binding(&self.cfg.push_key).is_some() {
+            hints.push(&push);
+        }
+        hints.extend([refresh.as_str(), "Tab jump"]);
+        match self.focus {
+            Focus::Diff => hints.push("j/k move"),
+            Focus::Title | Focus::Description => hints.push("Esc close"),
+            _ => hints.extend(["j/k move", "Enter activate", "Esc close"]),
+        }
+        shortcut_hint(&hints, width)
     }
     fn ensure_files(&mut self) {
         if self.file_cache.valid {
@@ -2127,8 +2112,12 @@ impl Panel {
         if self.focus == Focus::Diff && !self.can_focus(Focus::Diff) {
             self.leave_preview();
         }
-        self.preview
-            .render(frame, self.preview_area, self.focus == Focus::Diff);
+        self.preview.render(
+            frame,
+            self.preview_area,
+            self.focus == Focus::Diff,
+            self.focus.popup_keys(),
+        );
         if !self.preview_area.is_empty() && self.preview.available() {
             self.hits.push((self.preview_area, Hit::Focus(Focus::Diff)));
         }
@@ -3677,7 +3666,7 @@ mod tests {
             Focus::HistoryToggle,
             Focus::Base,
         ] {
-            panel.change_focus(false);
+            panel.key(KeyCode::Tab.into()).unwrap();
             assert_eq!(panel.focus, expected);
         }
         for expected in [
@@ -3687,7 +3676,9 @@ mod tests {
             Focus::Title,
             Focus::Base,
         ] {
-            panel.change_focus(true);
+            panel
+                .key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT))
+                .unwrap();
             assert_eq!(panel.focus, expected);
         }
         panel.worker = Some(thread::spawn(|| {}));
@@ -4410,6 +4401,31 @@ mod tests {
     }
 
     #[test]
+    fn short_preview_only_advertises_popup_keys_available_at_current_focus() {
+        let (_root, mut panel) = inline_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(100, 22)).unwrap();
+        panel.focus = Focus::Title;
+        terminal.draw(|f| panel.render(f)).unwrap();
+        assert!(!inline_screen(&terminal).contains("z popup"));
+        panel.key(KeyCode::Char('z').into()).unwrap();
+        assert_eq!(text(&panel.title), "z");
+
+        panel.focus = Focus::Stage;
+        terminal.draw(|f| panel.render(f)).unwrap();
+        let screen = inline_screen(&terminal);
+        assert!(screen.contains("z popup"));
+        assert!(!screen.contains("o popup"));
+        panel.key(KeyCode::Char('o').into()).unwrap();
+        assert!(panel.worker.is_none());
+        panel.key(KeyCode::Char('z').into()).unwrap();
+        assert!(popup_result(&mut panel)
+            .initial
+            .unwrap()
+            .patch
+            .contains("FIRST_INLINE_CONTENT"));
+    }
+
+    #[test]
     fn very_short_panels_do_not_focus_a_preview_without_a_code_row() {
         let (_root, mut panel) = inline_fixture();
         for height in [18, 24] {
@@ -4747,6 +4763,25 @@ mod tests {
             .unwrap();
         assert!(!panel.history.folded());
     }
+    #[test]
+    fn push_binding_matches_its_hint_and_invalid_chords_leave_typing_alone() {
+        let mut panel = fixture();
+        panel.focus = Focus::Title;
+        panel.cfg.push_key = "p+x".into();
+        panel.key(KeyCode::Char('x').into()).unwrap();
+        assert_eq!(text(&panel.title), "x");
+        assert!(!panel.commit_hint(100).contains("p+x"));
+
+        panel.cfg.push_key = "alt+f8".into();
+        assert!(panel.commit_hint(100).contains("alt+f8 push"));
+        panel.key(KeyCode::F(8).into()).unwrap();
+        assert!(panel.dialog.is_none());
+        panel
+            .key(KeyEvent::new(KeyCode::F(8), KeyModifiers::ALT))
+            .unwrap();
+        assert!(matches!(panel.dialog, Some(Dialog::Push(..))));
+    }
+
     #[test]
     fn editors_keep_unicode_and_multiline_and_shortcuts_are_configurable() {
         let mut panel = fixture();

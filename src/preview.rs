@@ -293,7 +293,8 @@ impl Preview {
 
     /// `true` asks the panel to return focus to its selected file.
     pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
-        if key.code == KeyCode::Char('r')
+        let navigation = crate::keys::navigation_key(key);
+        if navigation == Some(KeyCode::Char('r'))
             && !matches!(self.desired, Some(Request::Remote { .. }))
             && !self.viewer.as_ref().is_some_and(Viewer::review_active)
         {
@@ -305,7 +306,7 @@ impl Preview {
             return false;
         }
         self.viewer.as_mut().map_or_else(
-            || matches!(key.code, KeyCode::Esc | KeyCode::Char('q')),
+            || matches!(navigation, Some(KeyCode::Esc | KeyCode::Char('q'))),
             |viewer| viewer.key(key),
         )
     }
@@ -330,11 +331,20 @@ impl Preview {
         }
     }
 
-    pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
-        let title = if focused {
-            "Diff · z / Shift+Enter popup · Esc files"
+    pub(crate) fn render(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        focused: bool,
+        popup_keys: &[&str],
+    ) {
+        let popup = self.available() && !self.captures_input() && !popup_keys.is_empty();
+        let title = if !popup {
+            "Diff".to_string()
+        } else if focused {
+            format!("Diff · {} popup · Esc files", popup_keys.join(" / "))
         } else {
-            "Diff · Enter focus · z review"
+            format!("Diff · {} review", popup_keys.join(" / "))
         };
         let block = Block::bordered()
             .title(title)
@@ -347,9 +357,11 @@ impl Preview {
                 viewer.hide_review();
             }
             let message = if choosing {
-                "Enlarge panel to choose an agent · Esc cancel"
+                "Enlarge panel to choose an agent · Esc cancel".to_string()
+            } else if popup {
+                format!("{} popup · Enlarge panel to read diff", popup_keys[0])
             } else {
-                "Enlarge panel to read diff · o popup"
+                "Enlarge panel to read diff".to_string()
             };
             frame.render_widget(
                 Paragraph::new(message).style(Style::new().fg(Color::Gray)),
@@ -518,7 +530,7 @@ mod tests {
     fn screen(preview: &mut Preview) -> String {
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         terminal
-            .draw(|frame| preview.render(frame, frame.area(), true))
+            .draw(|frame| preview.render(frame, frame.area(), true, &[]))
             .unwrap();
         terminal
             .backend()

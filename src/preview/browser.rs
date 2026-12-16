@@ -93,23 +93,24 @@ impl Browser {
                 .as_mut()
                 .is_some_and(|viewer| viewer.key(key));
         }
-        if key.code == KeyCode::Char('/') && !self.preview.review_active() {
+        let navigation = crate::keys::navigation_key(key);
+        if navigation == Some(KeyCode::Char('/')) && !self.preview.review_active() {
             self.focus_files = true;
         }
         if self.focus_files && self.update_tree(|tree| tree.key(key)) {
             return false;
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        if matches!(navigation, Some(KeyCode::Tab | KeyCode::BackTab)) {
             self.focus_files = !self.focus_files;
             return false;
         }
         if !self.focus_files {
             return self.preview.key(key);
         }
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => return true,
-            KeyCode::Enter | KeyCode::Right => self.focus_files = false,
-            KeyCode::Char('r' | 's') => return self.preview.key(key),
+        match navigation {
+            Some(KeyCode::Esc | KeyCode::Char('q')) => return true,
+            Some(KeyCode::Enter | KeyCode::Right) => self.focus_files = false,
+            Some(KeyCode::Char('r' | 's')) => return self.preview.key(key),
             _ => (),
         }
         false

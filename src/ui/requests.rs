@@ -10,7 +10,7 @@ use crate::{
     theme::{shortcut_hint, NAVIGATION},
 };
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -24,6 +24,7 @@ use std::{
     thread,
 };
 
+const REVIEW_KEY: &str = "Shift+D";
 const ACCENT: Style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
 const MUTED: Style = Style::new().fg(Color::Gray);
 
@@ -357,21 +358,28 @@ impl Manager {
 
     /// Escape dismisses the topmost layer first. Only the list closes the manager.
     pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
+        let navigation = crate::keys::navigation_key(key);
         if !matches!(self.review, Load::Idle) {
-            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+            if matches!(navigation, Some(KeyCode::Esc | KeyCode::Char('q'))) {
                 self.review = Load::Idle;
             }
             return false;
         }
-        // Some terminals send a capital letter without a separate Shift flag.
-        let review = (key.code == KeyCode::Char('D') && key.modifiers == KeyModifiers::NONE)
-            || super::key_matches(key, "shift+d");
-        if review && !matches!(self.overlay, Some(Overlay::Target(_) | Overlay::Goto(_))) {
+        if !matches!(self.overlay, Some(Overlay::Target(_) | Overlay::Goto(_)))
+            && crate::keys::key_matches(key, REVIEW_KEY)
+        {
             self.start_review();
             return false;
         }
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('q') && !matches!(self.overlay, Some(Overlay::Target(_))))
+        let code = if matches!(self.overlay, Some(Overlay::Target(_))) {
+            key.code
+        } else if let Some(code) = navigation {
+            code
+        } else {
+            return false;
+        };
+        if code == KeyCode::Esc
+            || (code == KeyCode::Char('q') && !matches!(self.overlay, Some(Overlay::Target(_))))
         {
             return self.overlay.take().is_none();
         }
@@ -381,7 +389,7 @@ impl Manager {
                     self.set_target(target);
                 }
             }
-            Some(Overlay::Goto(query)) => match key.code {
+            Some(Overlay::Goto(query)) => match code {
                 KeyCode::Char(c) if c.is_ascii_digit() && query.len() < 19 => query.push(c),
                 KeyCode::Backspace => {
                     query.pop();
@@ -398,23 +406,21 @@ impl Manager {
                 result,
                 scroll,
                 limit,
-            }) => match key.code {
+            }) => match code {
                 KeyCode::Char('r') if !matches!(result, Load::Loading(_)) => {
                     let number = *number;
                     self.detail(number);
                 }
                 KeyCode::Char('g') => self.overlay = Some(Overlay::Goto(String::new())),
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *scroll = scroll.saturating_add(1).min(*limit)
-                }
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll = scroll.saturating_add(1).min(*limit),
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
                 KeyCode::PageDown => *scroll = scroll.saturating_add(10).min(*limit),
                 KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
                 KeyCode::Home => *scroll = 0,
                 KeyCode::End => *scroll = *limit,
                 _ => (),
             },
-            None => match key.code {
+            None => match code {
                 KeyCode::Tab | KeyCode::BackTab => {
                     self.branch_only = !self.branch_only;
                     self.selection = ListState::default();
@@ -431,8 +437,8 @@ impl Manager {
                         self.detail(number);
                     }
                 }
-                KeyCode::Down | KeyCode::Char('j') => self.navigate(1),
-                KeyCode::Up | KeyCode::Char('k') => self.navigate(-1),
+                KeyCode::Down => self.navigate(1),
+                KeyCode::Up => self.navigate(-1),
                 KeyCode::PageDown => self.navigate(self.list_area.height as isize),
                 KeyCode::PageUp => self.navigate(-(self.list_area.height as isize)),
                 _ => (),
@@ -574,7 +580,7 @@ impl Manager {
                 shortcut_hint(
                     &[
                         "g goto",
-                        "Shift+D diff",
+                        &format!("{REVIEW_KEY} diff"),
                         "Enter details",
                         "j/k move",
                         "Tab scope",
@@ -619,7 +625,9 @@ impl Manager {
                 let bounds = super::dialog_area(area, 94, area.height.saturating_sub(4));
                 let block = Block::bordered()
                     .title(format!("MR {number}"))
-                    .title_bottom("Shift+D diff · Esc back · j/k scroll · g goto · r refresh")
+                    .title_bottom(format!(
+                        "{REVIEW_KEY} diff · Esc back · j/k scroll · g goto · r refresh"
+                    ))
                     .border_style(ACCENT);
                 let inner = block.inner(bounds);
                 frame.render_widget(Clear, bounds);
@@ -815,7 +823,10 @@ mod tests {
         assert!(top.contains("@alex · topic → main") && !top.contains("Last paragraph"));
         manager.key(KeyCode::End.into());
         assert!(draw(&mut manager).contains("Last paragraph"));
-        manager.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::SHIFT));
+        manager.key(KeyEvent::new(
+            KeyCode::Char('d'),
+            crossterm::event::KeyModifiers::SHIFT,
+        ));
         assert!(draw(&mut manager).contains("Loading MR diff"));
         assert!(!manager.key(KeyCode::Esc.into()));
         assert!(draw(&mut manager).contains("MR 789"));

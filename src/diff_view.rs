@@ -395,7 +395,17 @@ impl Viewer {
             }
             return false;
         }
-        match key.code {
+        if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+            return true;
+        }
+        let code = if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::SHIFT {
+            KeyCode::Enter
+        } else if let Some(code) = crate::keys::navigation_key(key) {
+            code
+        } else {
+            return false;
+        };
+        match code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 if self.selection.take().is_none() {
                     return true;
@@ -409,13 +419,12 @@ impl Viewer {
                     Some(self.cursor)
                 };
             }
-            KeyCode::Char('s') if key.modifiers.is_empty() && !self.review_active() => {
+            KeyCode::Char('s') if !self.review_active() => {
                 self.toggle_mode();
             }
             KeyCode::Char('p') => self.open_delivery(),
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
-            KeyCode::Down | KeyCode::Char('j') => self.cursor = self.cursor.saturating_add(1),
-            KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Down => self.cursor = self.cursor.saturating_add(1),
+            KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::PageDown => {
                 self.cursor = self
                     .cursor
@@ -667,6 +676,23 @@ mod tests {
         assert!(!viewer.at_navigation_edge(false));
         viewer.key(KeyEvent::from(KeyCode::Esc));
         assert!(viewer.at_navigation_edge(true));
+    }
+
+    #[test]
+    fn modified_letters_do_not_start_delivery_or_change_the_diff_selection() {
+        let mut viewer = fixture();
+        viewer.cursor = 3;
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for ch in ['p', 'j', 'v', 'q'] {
+                assert!(!viewer.key(KeyEvent::new(KeyCode::Char(ch), modifiers)));
+            }
+        }
+        assert_eq!(viewer.cursor, 3);
+        assert!(!viewer.review_active());
+        assert!(viewer.status.is_empty());
+        // This fixture has no source; plain p still attempts delivery.
+        viewer.key(KeyCode::Char('p').into());
+        assert!(viewer.status.contains("source information"));
     }
 
     #[test]

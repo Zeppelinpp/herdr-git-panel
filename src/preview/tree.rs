@@ -301,7 +301,14 @@ impl FileTree {
 
     /// Return false for shortcuts owned by the surrounding review dialog.
     pub fn key(&mut self, key: KeyEvent) -> bool {
-        match key.code {
+        let code = if self.editing {
+            key.code
+        } else if let Some(code) = crate::keys::navigation_key(key) {
+            code
+        } else {
+            return false;
+        };
+        match code {
             KeyCode::Esc if self.editing || !self.query.is_empty() => {
                 self.query.clear();
                 self.editing = false;
@@ -322,8 +329,8 @@ impl FileTree {
                 self.filter();
             }
             KeyCode::Char('/') => self.editing = true,
-            KeyCode::Down | KeyCode::Char('j') => self.step(1),
-            KeyCode::Up | KeyCode::Char('k') => self.step(-1),
+            KeyCode::Down => self.step(1),
+            KeyCode::Up => self.step(-1),
             KeyCode::PageDown => self.step(self.area.height.saturating_sub(1).max(1) as isize),
             KeyCode::PageUp => self.step(-(self.area.height.saturating_sub(1).max(1) as isize)),
             KeyCode::Home => self.step(isize::MIN),
