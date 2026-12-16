@@ -36,19 +36,24 @@ impl BranchMode {
 
 pub(super) struct BranchPicker {
     mode: BranchMode,
+    // Keep the same candidates for display, scrolling and confirmation.
+    branches: Vec<String>,
     input: TextArea<'static>,
     list: ListState,
     area: Rect,
 }
 
 impl BranchPicker {
-    pub(super) fn new(mode: BranchMode) -> Self {
+    pub(super) fn new(mode: BranchMode, mut branches: Vec<String>) -> Self {
         let mut input = textarea("");
         if mode == BranchMode::Target {
+            branches.sort_unstable();
+            branches.dedup();
             input.set_placeholder_text("Search or type a branch name");
         }
         Self {
             mode,
+            branches,
             input,
             list: ListState::default().with_selected(Some(0)),
             area: Rect::default(),
@@ -67,18 +72,18 @@ impl BranchPicker {
         self.reset();
     }
 
-    fn confirm(&self, branches: &[String], index: usize) -> Option<String> {
+    fn confirm(&self, index: usize) -> Option<String> {
         self.mode
-            .choices(&self.input, branches)
+            .choices(&self.input, &self.branches)
             .get(index)
             .map(|s| s.to_string())
     }
 
-    pub(super) fn key(&mut self, key: KeyEvent, branches: &[String]) -> Option<String> {
+    pub(super) fn key(&mut self, key: KeyEvent) -> Option<String> {
         match key.code {
-            KeyCode::Enter => return self.confirm(branches, self.list.selected()?),
+            KeyCode::Enter => return self.confirm(self.list.selected()?),
             KeyCode::Down | KeyCode::Up => {
-                let len = self.mode.choices(&self.input, branches).len();
+                let len = self.mode.choices(&self.input, &self.branches).len();
                 move_list(
                     &mut self.list,
                     len,
@@ -105,15 +110,15 @@ impl BranchPicker {
         None
     }
 
-    pub(super) fn mouse(&mut self, mouse: MouseEvent, branches: &[String]) -> Option<String> {
+    pub(super) fn mouse(&mut self, mouse: MouseEvent) -> Option<String> {
         match mouse.kind {
-            MouseEventKind::ScrollDown => self.key(KeyCode::Down.into(), branches),
-            MouseEventKind::ScrollUp => self.key(KeyCode::Up.into(), branches),
+            MouseEventKind::ScrollDown => self.key(KeyCode::Down.into()),
+            MouseEventKind::ScrollUp => self.key(KeyCode::Up.into()),
             MouseEventKind::Down(MouseButton::Left)
                 if self.area.contains((mouse.column, mouse.row).into()) =>
             {
                 let index = self.list.offset() + usize::from(mouse.row - self.area.y);
-                self.confirm(branches, index)
+                self.confirm(index)
             }
             _ => None,
         }
@@ -123,13 +128,7 @@ impl BranchPicker {
         self.area = Rect::default();
     }
 
-    pub(super) fn render(
-        &mut self,
-        frame: &mut Frame,
-        area: Rect,
-        branches: &[String],
-        current: &str,
-    ) {
+    pub(super) fn render(&mut self, frame: &mut Frame, area: Rect, current: &str) {
         let (bounds, block, label) = match self.mode {
             BranchMode::Comparison => (
                 dialog_area(area, 80, 20),
@@ -153,6 +152,7 @@ impl BranchPicker {
         .areas(inner);
         paint_input(frame, input, &mut self.input, label, true);
         self.area = list;
+        let branches = &self.branches;
         let choices = self.mode.choices(&self.input, branches);
         let count = choices.len();
         move_list(&mut self.list, count, 0);
@@ -199,18 +199,18 @@ mod tests {
     fn typing_and_pasting_return_to_the_first_match() {
         let branches = ["topic/a".into(), "topic/b".into(), "topic/c".into()];
         for mode in [BranchMode::Comparison, BranchMode::Target] {
-            let mut picker = BranchPicker::new(mode);
-            picker.key(KeyCode::Down.into(), &branches);
-            picker.key(KeyCode::Down.into(), &branches);
-            picker.key(KeyCode::Char('t').into(), &branches);
+            let mut picker = BranchPicker::new(mode, branches.to_vec());
+            picker.key(KeyCode::Down.into());
+            picker.key(KeyCode::Down.into());
+            picker.key(KeyCode::Char('t').into());
             assert_eq!(
-                picker.key(KeyCode::Enter.into(), &branches).as_deref(),
+                picker.key(KeyCode::Enter.into()).as_deref(),
                 Some("topic/a")
             );
-            picker.key(KeyCode::Down.into(), &branches);
+            picker.key(KeyCode::Down.into());
             picker.paste("op\r\nic");
             assert_eq!(
-                picker.key(KeyCode::Enter.into(), &branches).as_deref(),
+                picker.key(KeyCode::Enter.into()).as_deref(),
                 Some("topic/a")
             );
         }
@@ -219,30 +219,27 @@ mod tests {
     #[test]
     fn only_targets_promote_exact_names_and_offer_unfetched_names_after_matches() {
         let branches = ["local/release".into(), "release".into()];
-        let mut comparison = BranchPicker::new(BranchMode::Comparison);
-        let mut target = BranchPicker::new(BranchMode::Target);
+        let mut comparison = BranchPicker::new(BranchMode::Comparison, branches.to_vec());
+        let mut target = BranchPicker::new(BranchMode::Target, branches.to_vec());
         comparison.paste("release");
         target.paste("release");
         assert_eq!(
-            comparison.key(KeyCode::Enter.into(), &branches).as_deref(),
+            comparison.key(KeyCode::Enter.into()).as_deref(),
             Some("local/release")
         );
         assert_eq!(
-            target.key(KeyCode::Enter.into(), &branches).as_deref(),
+            target.key(KeyCode::Enter.into()).as_deref(),
             Some("release")
         );
-        let mut target = BranchPicker::new(BranchMode::Target);
+        let mut target = BranchPicker::new(BranchMode::Target, branches.to_vec());
         target.paste("loc");
         assert_eq!(
-            target.key(KeyCode::Enter.into(), &branches).as_deref(),
+            target.key(KeyCode::Enter.into()).as_deref(),
             Some("local/release")
         );
-        target.key(KeyCode::Down.into(), &branches);
-        assert_eq!(
-            target.key(KeyCode::Enter.into(), &branches).as_deref(),
-            Some("loc")
-        );
+        target.key(KeyCode::Down.into());
+        assert_eq!(target.key(KeyCode::Enter.into()).as_deref(), Some("loc"));
         target.paste(" unknown");
-        assert_eq!(target.key(KeyCode::Enter.into(), &branches), None);
+        assert_eq!(target.key(KeyCode::Enter.into()), None);
     }
 }

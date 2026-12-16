@@ -1,6 +1,6 @@
 //! Read-only MR browsing. Each worktree/remote/branch owns its receivers, so
 //! replies from an old checkout cannot populate a new checkout's panel.
-mod target;
+use super::branch_picker::{BranchMode, BranchPicker};
 
 use crate::{
     forge::{self, Request, State},
@@ -90,7 +90,7 @@ impl<T> Load<T> {
 }
 
 enum Overlay {
-    Target(Box<target::Picker>),
+    Target(Box<BranchPicker>),
     Goto(String),
     Detail {
         number: u64,
@@ -184,7 +184,26 @@ impl Manager {
     }
 
     pub(crate) fn update_branches(&mut self, snapshot: &Snapshot) {
-        self.branches = target::suggestions(snapshot, &self.client.remote);
+        // Target branch names are relative to the selected forge remote.
+        let mut branches = Vec::new();
+        for name in &snapshot.branches {
+            let owner = snapshot
+                .remotes
+                .iter()
+                .filter(|r| {
+                    name.strip_prefix(r.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('/'))
+                })
+                .max_by_key(|r| r.len());
+            match owner {
+                Some(r) if r == &self.client.remote => {
+                    branches.push(name[r.len() + 1..].to_owned())
+                }
+                Some(_) => (),
+                None => branches.push(name.clone()),
+            }
+        }
+        self.branches = branches;
     }
 
     pub(crate) fn has_overlay(&self) -> bool {
@@ -259,7 +278,10 @@ impl Manager {
         if let Some(filter) = &self.filtered {
             branches.push(filter.target.clone());
         }
-        self.overlay = Some(Overlay::Target(Box::new(target::Picker::new(branches))));
+        self.overlay = Some(Overlay::Target(Box::new(BranchPicker::new(
+            BranchMode::Target,
+            branches,
+        ))));
     }
 
     fn set_target(&mut self, target: String) {

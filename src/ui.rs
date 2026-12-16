@@ -350,9 +350,6 @@ fn dialog_area(area: Rect, width: u16, height: u16) -> Rect {
         h,
     )
 }
-fn comparison_refs(snapshot: Option<&Snapshot>) -> &[String] {
-    snapshot.map_or(&[], |s| &s.branches)
-}
 fn move_list(state: &mut ListState, count: usize, delta: isize) {
     if count == 0 {
         state.select(None);
@@ -1123,9 +1120,12 @@ impl Panel {
         }
         match self.focus {
             Focus::Base => {
-                self.dialog = Some(Dialog::Branches(Box::new(BranchPicker::new(
-                    BranchMode::Comparison,
-                ))))
+                if let Some(snapshot) = &self.snapshot {
+                    self.dialog = Some(Dialog::Branches(Box::new(BranchPicker::new(
+                        BranchMode::Comparison,
+                        snapshot.branches.clone(),
+                    ))));
+                }
             }
             Focus::Stage => self.stage = !self.stage,
             Focus::Commit => {
@@ -1446,7 +1446,7 @@ impl Panel {
         }
         match dialog {
             Dialog::Branches(picker) => {
-                if let Some(name) = picker.key(key, comparison_refs(self.snapshot.as_ref())) {
+                if let Some(name) = picker.key(key) {
                     self.choose_branch(name);
                     return Ok(true);
                 }
@@ -1548,7 +1548,7 @@ impl Panel {
             return Ok(());
         }
         if let Some(Dialog::Branches(picker)) = &mut self.dialog {
-            if let Some(name) = picker.mouse(mouse, comparison_refs(self.snapshot.as_ref())) {
+            if let Some(name) = picker.mouse(mouse) {
                 self.dialog = None;
                 self.choose_branch(name);
             }
@@ -2211,13 +2211,8 @@ impl Panel {
         self.hits.clear();
         match dialog {
             Dialog::Branches(picker) => {
-                let snapshot = self.snapshot.as_ref();
-                picker.render(
-                    frame,
-                    frame.area(),
-                    comparison_refs(snapshot),
-                    snapshot.map_or("", |s| s.base.as_str()),
-                );
+                let current = self.snapshot.as_ref().map_or("", |s| s.base.as_str());
+                picker.render(frame, frame.area(), current);
             }
             Dialog::Mr(form) => {
                 let area = dialog_area(frame.area(), 88, 27);
