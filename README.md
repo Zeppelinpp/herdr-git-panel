@@ -152,6 +152,8 @@ text inputs. Switching pages keeps the commit draft, MR selection and filters.
 The icons beside the tabs show up to three requests from the current worktree's
 branch in the same project: **● Open**, **✓ Merged**, **× Closed**.
 
+![MRs page showing recent requests, their target branches and the selected open request !145](docs/mrs-preview.png)
+
 The MRs page shows the 30 most recently updated requests by default. `Tab`
 switches between the whole repository and the current **source** branch.
 Press `t` or click **Target** to search local and fetched branch names, then use
@@ -161,8 +163,6 @@ apply the target filter before the 30-result limit. It works in either scope
 and does not change the Git comparison or push destination.
 
 - `j` / `k` or arrows move; `Enter` or a click opens the selected request.
-- `Shift+D` opens the selected request's changed files in the review popup.
-  It also works in details. `Esc` returns to the same request.
 - `g` opens **Go to MR number**. Type a positive project number or paste `!42`
   or `#42`, then press `Enter`. This also works outside the latest 30.
 - Details include status, author, source and target, URL and description.
@@ -170,9 +170,15 @@ and does not change the Git comparison or push destination.
 - `r` refreshes the current list or detail. `Ctrl+R` on the main panel refreshes
   the branch summary.
 
+Press `Shift+D` from the list or details to review the selected request. Press
+`s` to switch between unified and side-by-side diffs, or `Esc` to return to the
+same request.
+
+![Reviewing !145 with the changed file tree and a side-by-side diff of conversation.rs](docs/mr-review-preview.png)
+
 MR review reads a snapshot of the patches supplied by the forge. It never checks
 out a branch or reads the local working copy for missing context. Use `Tab` to
-switch panes and `s` to change layout. Local agent ranges and loading additional
+switch panes. Local agent ranges and loading additional
 context are disabled. Reopen the review to get updated patches. Binary, collapsed
 and omitted patches are labelled. Reviews are limited to 3,000 files, 8 MiB of
 patches and 100,000 lines per file. The panel reports an error if it cannot
@@ -242,7 +248,7 @@ Close and reopen an existing panel after updating.
 To install a specific published version:
 
 ```sh
-herdr plugin install Zeppelinpp/herdr-git-panel --ref v0.7.8
+herdr plugin install Zeppelinpp/herdr-git-panel --ref v0.8.0
 ```
 
 `plugin update` follows the installation's saved source/ref. A version pinned with

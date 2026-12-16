@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.0] - 2026-12-16
 
 ### Added
 
@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- Keep the current focus and explain why Commit or Push is unavailable when invoked by shortcut. Recheck pending actions after a background refresh.
+- Ignore malformed Push shortcuts and prevent modified keys such as `Ctrl+P` from activating plain-letter commands in the diff popup.
+- Show only review popup shortcuts that apply to the current focus, including in short panels.
 - Review MRs on older GitLab servers that return HTTP 404 for `/diffs` by using `/changes` and checking the file count and overflow flag. Forge errors now report HTTP status when available.
 
 ## [0.7.8] - 2026-12-01
