@@ -366,7 +366,14 @@ impl Viewer {
         }
     }
 
+    pub(crate) fn limit_to_patch(&mut self) {
+        self.doc.limit_to_patch();
+    }
+
     fn expand(&mut self, bottom: bool, all: bool) {
+        if self.doc.patch_only() {
+            return;
+        }
         match self.doc.toggle(self.cursor, bottom, all) {
             ExpandResult::Changed { anchor } => self.anchor(anchor),
             ExpandResult::NeedsContext => {
@@ -394,6 +401,7 @@ impl Viewer {
                     return true;
                 }
             }
+            KeyCode::Char('v' | 'p' | 'r' | ' ') if self.doc.patch_only() => (),
             KeyCode::Char('v') => {
                 self.selection = if self.selection.is_some() {
                     None
@@ -482,7 +490,7 @@ impl Viewer {
             MouseEventKind::Down(MouseButton::Left) => {
                 let previous = self.cursor;
                 self.cursor = self.top + usize::from(mouse.row - self.body.y);
-                if !self.doc.is_fold(self.cursor) {
+                if !self.doc.patch_only() && !self.doc.is_fold(self.cursor) {
                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                         self.selection.get_or_insert(previous);
                     } else {
@@ -577,7 +585,9 @@ impl Viewer {
             DiffMode::SideBySide => "s unified",
         };
         let close = if embedded { "Esc files" } else { "q close" };
-        let shortcuts: &[&str] = if self.selection.is_some() {
+        let shortcuts: &[&str] = if self.doc.patch_only() {
+            &[layout, "←→ pan", "[ ] changes", close]
+        } else if self.selection.is_some() {
             &["↑↓ extend", "p send to agent", "v/Esc cancel"]
         } else if self.doc.is_empty() {
             &["r refresh", close]

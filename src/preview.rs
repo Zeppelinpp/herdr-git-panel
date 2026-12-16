@@ -38,11 +38,23 @@ impl ReviewFile {
         Self { request, counts }
     }
 
+    pub(crate) fn remote(reference: String, file: crate::forge::diff::File) -> Self {
+        Self {
+            request: Request::Remote {
+                reference,
+                path: file.path,
+                patch: file.patch.into(),
+            },
+            counts: file.counts,
+        }
+    }
+
     fn path(&self) -> &str {
         match &self.request {
             Request::Working { path, .. }
             | Request::Branch { path, .. }
-            | Request::Commit { path, .. } => path,
+            | Request::Commit { path, .. }
+            | Request::Remote { path, .. } => path,
         }
     }
 }
@@ -53,9 +65,23 @@ pub(crate) const MIN_HEIGHT: u16 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Request {
-    Working { kind: ChangeKind, path: String },
-    Branch { base: String, path: String },
-    Commit { sha: String, path: String },
+    Working {
+        kind: ChangeKind,
+        path: String,
+    },
+    Branch {
+        base: String,
+        path: String,
+    },
+    Commit {
+        sha: String,
+        path: String,
+    },
+    Remote {
+        reference: String,
+        path: String,
+        patch: std::sync::Arc<str>,
+    },
 }
 
 impl Request {
@@ -71,6 +97,15 @@ impl Request {
             }),
             Self::Branch { base, path } => repo.diff_data(base, "", path),
             Self::Commit { sha, path } => repo.diff_data("", sha, path),
+            Self::Remote {
+                reference,
+                path,
+                patch,
+            } => Ok(DiffData {
+                title: format!("{reference} · {path}"),
+                patch: patch.to_string(),
+                source: None,
+            }),
         }
     }
 }
@@ -178,9 +213,13 @@ impl Preview {
             result,
         });
         thread::spawn(move || {
-            let prepared = request
-                .read(&repo)
-                .map(|data| Viewer::new(data, mode, wake.clone()));
+            let prepared = request.read(&repo).map(|data| {
+                let mut viewer = Viewer::new(data, mode, wake.clone());
+                if matches!(request, Request::Remote { .. }) {
+                    viewer.limit_to_patch();
+                }
+                viewer
+            });
             let _ = sender.send(prepared);
             if let Some(wake) = wake {
                 let _ = wake.try_send(());
@@ -255,6 +294,7 @@ impl Preview {
     /// `true` asks the panel to return focus to its selected file.
     pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
         if key.code == KeyCode::Char('r')
+            && !matches!(self.desired, Some(Request::Remote { .. }))
             && !self.viewer.as_ref().is_some_and(Viewer::review_active)
         {
             self.invalidate(self.wake.clone());

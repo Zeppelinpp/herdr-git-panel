@@ -1,4 +1,5 @@
 //! Read-only pull/merge requests for an explicitly selected Git remote.
+pub mod diff;
 
 use crate::git::{command, Remote, Repo};
 use anyhow::{anyhow, bail, ensure, Context, Result};

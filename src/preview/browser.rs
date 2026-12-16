@@ -178,3 +178,71 @@ impl Browser {
             .render_content(frame, body, !self.focus_files, false);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{forge::diff::File, preview::ReviewFile};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn serialized_mr_review_navigates_patches_without_reading_local_files() {
+        let (wake, events) = std::sync::mpsc::sync_channel(1);
+        let files = [
+            ("src/lib.rs", "@@ -5,2 +5,2 @@\n-old\n+remote\n same\n"),
+            (
+                "picture.png",
+                "Forge: No text patch supplied (binary or omitted)\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, patch)| {
+            ReviewFile::remote(
+                "!45".into(),
+                File {
+                    path: path.into(),
+                    patch: patch.into(),
+                    counts: None,
+                },
+            )
+        })
+        .collect();
+        let popup = DiffPopup {
+            initial: None,
+            repo: "/no-local-checkout".into(),
+            files,
+            selected: 0,
+            focus_files: true,
+        };
+        let data = serde_json::to_vec(&popup).unwrap();
+        let mut browser = Browser::new(
+            serde_json::from_slice(&data).unwrap(),
+            DiffMode::SideBySide,
+            Some(wake),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
+        let mut screen = |browser: &mut Browser| -> String {
+            events.recv_timeout(Duration::from_secs(5)).unwrap();
+            browser.poll();
+            terminal.draw(|f| browser.render(f, f.area())).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        let first = screen(&mut browser);
+        assert!(first.contains("!45 · src/lib.rs") && first.contains("+ remote"));
+        assert!(first.contains("4 unchanged lines outside patch"));
+        assert!(!first.contains("Enter to load") && !first.contains("p agent"));
+        browser.key(KeyCode::Char('j').into());
+        browser
+            .preview
+            .start_latest(browser.preview.deadline.unwrap());
+        let second = screen(&mut browser);
+        assert!(second.contains("!45 · picture.png"));
+        assert!(second.contains("No text patch supplied"));
+    }
+}

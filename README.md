@@ -38,6 +38,7 @@ The panel combines branch selection, working-tree changes, commit controls, inli
 | Switch between files and diff inside the popup | `Tab` / `Shift+Tab` |
 | Switch between Commit and MRs | Click the page tabs or press `1` / `2` outside text inputs; `m` toggles pages |
 | Filter MRs by target branch | `t` to choose, `x` to clear |
+| Review the selected MR / PR diff | `Shift+D` from the list or request details |
 | Go to an MR / PR by number | `g` in the manager, type its number, then `Enter` |
 | Switch between unified and side-by-side in the focused diff | `s` |
 | Select diff lines / choose an agent target | `v`, then arrows / `p` |
@@ -71,7 +72,7 @@ width and 88% of its height. Outside Herdr this opens a local dialog. Use `z` if
 the terminal cannot report modified Enter keys.
 
 The left pane groups changed files by directory for the working tree, branch
-comparison or expanded commit. Single-child folders share a row. File rows
+comparison, expanded commit or MR. Single-child folders share a row. File rows
 show type markers or working-tree status, plus additions and deletions when
 available and space permits. Staged and unstaged entries stay separate.
 
@@ -160,12 +161,22 @@ apply the target filter before the 30-result limit. It works in either scope
 and does not change the Git comparison or push destination.
 
 - `j` / `k` or arrows move; `Enter` or a click opens the selected request.
+- `Shift+D` opens the selected request's changed files in the review popup.
+  It also works in details. `Esc` returns to the same request.
 - `g` opens **Go to MR number**. Type a positive project number or paste `!42`
   or `#42`, then press `Enter`. This also works outside the latest 30.
 - Details include status, author, source and target, URL and description.
   Scroll with `j` / `k`, page keys or the mouse wheel. `Esc` returns one level.
 - `r` refreshes the current list or detail. `Ctrl+R` on the main panel refreshes
   the branch summary.
+
+MR review reads a snapshot of the patches supplied by the forge. It never checks
+out a branch or reads the local working copy for missing context. Use `Tab` to
+switch panes and `s` to change layout. Local agent ranges and loading additional
+context are disabled. Reopen the review to get updated patches. Binary, collapsed
+and omitted patches are labelled. Reviews are limited to 3,000 files, 8 MiB of
+patches and 100,000 lines per file. The panel reports an error if it cannot
+verify the file count.
 
 The panel uses authenticated, read-only `gh api` or `glab api` requests. It
 queries the branch in the background on opening, changing worktree, branch or

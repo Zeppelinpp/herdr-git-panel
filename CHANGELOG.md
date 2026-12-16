@@ -8,6 +8,7 @@
 - Browse a compact directory tree with file-type markers and line counts. Press `/` to filter paths or click a folder to fold it.
 - Highlight source code with the active theme in inline and popup diffs.
 - Switch between Commit and MRs with `1` / `2`. Browse requests by source and target branch, press `Enter` for details or `g` to go to a number.
+- Press `Shift+D` on a request to review the GitLab or GitHub patches without checking out the branch.
 - Compare old and new code side by side in inline and popup diffs. Press `s` to switch layouts, or set `diff_mode` to `side-by-side` in `config.json`. The default is `unified`.
 
 ## [0.7.8] - 2026-12-01

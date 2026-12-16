@@ -551,6 +551,8 @@ pub struct DiffData {
     #[serde(default)]
     pub source: Option<DiffSource>,
 }
+/// Local reviews carry the first patch and lazy file requests. A remote review
+/// carries only the forge's immutable patches; no path is read from disk.
 #[derive(Debug, Deserialize, Serialize)]
 pub struct DiffPopup {
     #[serde(flatten)]

@@ -189,6 +189,7 @@ pub struct PreparedContext {
 #[derive(Debug)]
 pub struct Document {
     mode: DiffMode,
+    patch_only: bool,
     blocks: Vec<Block>,
     // Only lines already present in the patch are stored here. Gaps in the
     // original file never allocate one object per hidden line.
@@ -215,6 +216,7 @@ impl Document {
         let mut new_syntax = Highlighter::new(path);
         let mut document = Self {
             mode,
+            patch_only: false,
             blocks: Vec::new(),
             known: Vec::new(),
             old_highlights: Highlights::new(),
@@ -316,6 +318,8 @@ impl Document {
                 whole_file = true;
             } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
                 messages.push("Binary file — no text diff".to_string());
+            } else if let Some(message) = line.strip_prefix("Forge: ") {
+                messages.push(safe_text(message));
             } else if line.starts_with("old mode ")
                 || line.starts_with("new mode ")
                 || line.starts_with("rename from ")
@@ -369,14 +373,27 @@ impl Document {
             .max()
             .unwrap_or(0);
         document.gutter_digits = old.max(new).to_string().len().max(4);
-        document.show_initial_context();
+        document.show_initial_context(DEFAULT_CONTEXT_LINES);
         document.rebuild();
         document
     }
 
-    /// Initialize only from context already carried by the patch. This runs
-    /// once: attaching full content later must preserve explicit user folds.
-    fn show_initial_context(&mut self) {
+    /// A forge patch is a snapshot. Show all supplied context and never imply
+    /// that missing lines can be read from the local worktree.
+    pub fn limit_to_patch(&mut self) {
+        self.patch_only = true;
+        self.show_initial_context(usize::MAX);
+        if let Some(Block::Gap(gap)) = self.blocks.last_mut() {
+            gap.len.get_or_insert(gap.top);
+        }
+        self.rebuild();
+    }
+
+    pub fn patch_only(&self) -> bool {
+        self.patch_only
+    }
+
+    fn show_initial_context(&mut self, limit: usize) {
         for index in 0..self.blocks.len() {
             let Block::Gap(gap) = &self.blocks[index] else {
                 continue;
@@ -384,7 +401,7 @@ impl Document {
             let before_change = matches!(self.blocks.get(index + 1), Some(Block::Changes(_)));
             let after_change = index > 0 && matches!(self.blocks[index - 1], Block::Changes(_));
             let top = if after_change {
-                (0..DEFAULT_CONTEXT_LINES.min(gap.len.unwrap_or(usize::MAX)))
+                (0..limit.min(gap.len.unwrap_or(usize::MAX)))
                     .take_while(|offset| self.context_line(gap.new + offset).is_some())
                     .count()
             } else {
@@ -392,7 +409,7 @@ impl Document {
             };
             let bottom = if before_change {
                 let len = gap.len.unwrap_or(0);
-                (0..DEFAULT_CONTEXT_LINES.min(len.saturating_sub(top)))
+                (0..limit.min(len.saturating_sub(top)))
                     .take_while(|offset| self.context_line(gap.new + len - 1 - offset).is_some())
                     .count()
             } else {
@@ -733,6 +750,9 @@ impl Document {
             (Block::Gap(gap), ProjectionKind::Fold) => {
                 let count = gap.len.map(|len| len.saturating_sub(gap.top + gap.bottom));
                 let text = match count {
+                    Some(count) if self.patch_only => {
+                        format!("  ⋯ {count} unchanged lines outside patch")
+                    }
                     Some(count) => format!(
                         "  ⋯ {count} unchanged lines  [Enter expand · t ↓20 · b ↑20 · a all]"
                     ),

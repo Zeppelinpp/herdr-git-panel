@@ -5,11 +5,12 @@ mod target;
 use crate::{
     forge::{self, Request, State},
     git::{Repo, Snapshot},
-    host::Config,
+    host::{Config, DiffPopup},
+    preview::ReviewFile,
     theme::{shortcut_hint, NAVIGATION},
 };
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -116,6 +117,7 @@ pub(crate) struct Manager {
     selection: ListState,
     list_area: Rect,
     overlay: Option<Overlay>,
+    review: Load<DiffPopup>,
 }
 
 impl Manager {
@@ -159,6 +161,7 @@ impl Manager {
             selection: ListState::default(),
             list_area: Rect::default(),
             overlay: None,
+            review: Load::Idle,
         }
     }
 
@@ -185,7 +188,56 @@ impl Manager {
     }
 
     pub(crate) fn has_overlay(&self) -> bool {
-        self.overlay.is_some()
+        self.overlay.is_some() || !matches!(self.review, Load::Idle)
+    }
+
+    fn start_review(&mut self) {
+        let selected = match &self.overlay {
+            Some(Overlay::Detail {
+                result: Load::Ready(item),
+                ..
+            }) => item,
+            None => {
+                let Load::Ready(items) = self.current() else {
+                    return;
+                };
+                let Some(item) = items.get(self.selection.selected().unwrap_or(0)) else {
+                    return;
+                };
+                item
+            }
+            _ => return,
+        };
+        let reference = selected.reference.clone();
+        let number = selected.number;
+        self.review = self.client.query(move |c| {
+            let changes = forge::diff::files(&c.repo, &c.remote, &c.hosts, number)?;
+            let files = changes
+                .into_iter()
+                .map(|file| ReviewFile::remote(reference.clone(), file))
+                .collect();
+            Ok(DiffPopup {
+                initial: None,
+                repo: c.repo.path.clone(),
+                files,
+                selected: 0,
+                focus_files: true,
+            })
+        });
+    }
+
+    pub(crate) fn take_review(&mut self) -> Option<DiffPopup> {
+        if !matches!(self.review, Load::Ready(_)) {
+            return None;
+        }
+        let Load::Ready(popup) = std::mem::replace(&mut self.review, Load::Idle) else {
+            unreachable!()
+        };
+        Some(popup)
+    }
+
+    pub(crate) fn review_failed(&mut self, message: String) {
+        self.review = Load::Failed(message);
     }
 
     pub(crate) fn open(&mut self) {
@@ -248,7 +300,8 @@ impl Manager {
     }
 
     pub(crate) fn poll(&mut self) -> bool {
-        let mut changed = self.associated.poll();
+        let mut changed = self.review.poll();
+        changed |= self.associated.poll();
         changed |= self.recent.poll();
         if let Some(filtered) = &mut self.filtered {
             changed |= filtered.data.poll();
@@ -304,6 +357,19 @@ impl Manager {
 
     /// Escape dismisses the topmost layer first. Only the list closes the manager.
     pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(self.review, Load::Idle) {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.review = Load::Idle;
+            }
+            return false;
+        }
+        // Some terminals send a capital letter without a separate Shift flag.
+        let review = (key.code == KeyCode::Char('D') && key.modifiers == KeyModifiers::NONE)
+            || super::key_matches(key, "shift+d");
+        if review && !matches!(self.overlay, Some(Overlay::Target(_) | Overlay::Goto(_))) {
+            self.start_review();
+            return false;
+        }
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('q') && !matches!(self.overlay, Some(Overlay::Target(_))))
         {
@@ -376,6 +442,9 @@ impl Manager {
     }
 
     pub(crate) fn mouse(&mut self, mouse: MouseEvent) {
+        if !matches!(self.review, Load::Idle) {
+            return;
+        }
         if let Some(Overlay::Target(picker)) = &mut self.overlay {
             if let Some(target) = picker.mouse(mouse) {
                 self.set_target(target);
@@ -505,6 +574,7 @@ impl Manager {
                 shortcut_hint(
                     &[
                         "g goto",
+                        "Shift+D diff",
                         "Enter details",
                         "j/k move",
                         "Tab scope",
@@ -549,7 +619,7 @@ impl Manager {
                 let bounds = super::dialog_area(area, 94, area.height.saturating_sub(4));
                 let block = Block::bordered()
                     .title(format!("MR {number}"))
-                    .title_bottom("Esc back · j/k scroll · g goto · r refresh")
+                    .title_bottom("Shift+D diff · Esc back · j/k scroll · g goto · r refresh")
                     .border_style(ACCENT);
                 let inner = block.inner(bounds);
                 frame.render_widget(Clear, bounds);
@@ -571,6 +641,23 @@ impl Manager {
             }
             None => (),
         }
+        let notice = match &self.review {
+            Load::Loading(_) => "Loading MR diff…",
+            Load::Failed(error) => error,
+            _ => return,
+        };
+        let bounds = super::dialog_area(area, 68, 8);
+        let block = Block::bordered()
+            .title("Review changes")
+            .title_bottom("Esc back")
+            .border_style(ACCENT);
+        frame.render_widget(Clear, bounds);
+        frame.render_widget(
+            Paragraph::new(notice)
+                .block(block)
+                .wrap(Wrap { trim: false }),
+            bounds,
+        );
     }
 }
 
@@ -697,6 +784,12 @@ mod tests {
             assert!(list.contains(label), "{label}");
         }
         manager.key(KeyCode::Char('j').into());
+        manager.key(KeyCode::Char('d').into());
+        assert!(!manager.has_overlay());
+        manager.key(KeyCode::Char('D').into());
+        assert!(draw(&mut manager).contains("Loading MR diff"));
+        assert!(!manager.key(KeyCode::Esc.into()));
+        assert_eq!(manager.selected(), Some(13));
         manager.key(KeyCode::Enter.into());
         assert!(draw(&mut manager).contains("MR 13"));
         assert!(!manager.key(KeyCode::Esc.into()));
@@ -722,6 +815,10 @@ mod tests {
         assert!(top.contains("@alex · topic → main") && !top.contains("Last paragraph"));
         manager.key(KeyCode::End.into());
         assert!(draw(&mut manager).contains("Last paragraph"));
+        manager.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::SHIFT));
+        assert!(draw(&mut manager).contains("Loading MR diff"));
+        assert!(!manager.key(KeyCode::Esc.into()));
+        assert!(draw(&mut manager).contains("MR 789"));
         assert!(!manager.key(KeyCode::Esc.into()));
         assert_eq!(manager.selected(), Some(12));
         assert!(manager.key(KeyCode::Esc.into()));

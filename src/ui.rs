@@ -176,6 +176,7 @@ enum Update {
     Done,
     Mr(String),
     Diff(Box<DiffPopup>),
+    ReviewFailed(String),
     DiscardReady(Box<DiscardPlan>),
     FileAction(Box<FileActionResult>),
 }
@@ -496,6 +497,39 @@ impl Panel {
         if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
             self.dirty |= viewer.poll();
         }
+        self.receive_git();
+        if self.page == Page::Requests && self.dialog.is_none() && !self.busy() {
+            if let Some(popup) = self
+                .requests
+                .as_mut()
+                .and_then(requests::Manager::take_review)
+            {
+                self.show_diff(popup);
+            }
+        }
+    }
+
+    fn show_diff(&mut self, data: DiffPopup) {
+        if env::var_os("HERDR_SOCKET_PATH").is_some() {
+            let remote = self.page == Page::Requests;
+            self.work("Opening diff popup…", move || {
+                match host::open_diff(&data) {
+                    Ok(()) => Ok(Update::Done),
+                    Err(error) if remote => Ok(Update::ReviewFailed(format!("{error:#}"))),
+                    Err(error) => Err(error),
+                }
+            });
+        } else {
+            self.message.clear();
+            self.dialog = Some(Dialog::Diff(Box::new(Browser::new(
+                data,
+                self.cfg.diff_mode,
+                self.wake.clone(),
+            ))));
+        }
+    }
+
+    fn receive_git(&mut self) {
         let Ok(result) = self.receiver.try_recv() else {
             return;
         };
@@ -549,19 +583,11 @@ impl Panel {
                 }
                 self.message = "Merge request created".into();
             }
-            Ok(Update::Diff(data)) => {
-                if env::var_os("HERDR_SOCKET_PATH").is_some() {
-                    self.work("Opening diff popup…", move || {
-                        host::open_diff(&data)?;
-                        Ok(Update::Done)
-                    });
-                } else {
-                    self.message.clear();
-                    self.dialog = Some(Dialog::Diff(Box::new(Browser::new(
-                        *data,
-                        self.cfg.diff_mode,
-                        self.wake.clone(),
-                    ))));
+            Ok(Update::Diff(data)) => self.show_diff(*data),
+            Ok(Update::ReviewFailed(message)) => {
+                self.message.clear();
+                if let Some(manager) = &mut self.requests {
+                    manager.review_failed(message);
                 }
             }
             Ok(Update::Done) => self.message.clear(),
@@ -969,6 +995,7 @@ impl Panel {
             return;
         };
         let mut files: Vec<_> = match &request {
+            PreviewRequest::Remote { .. } => return,
             PreviewRequest::Working { .. } => snapshot
                 .working
                 .files
