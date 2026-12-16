@@ -911,6 +911,29 @@ impl Panel {
             break;
         }
     }
+    fn action_disabled_reason(&self, focus: Focus) -> Option<&'static str> {
+        let Some(snapshot) = &self.snapshot else {
+            return Some("Repository is loading");
+        };
+        let files = &snapshot.working.files;
+        match focus {
+            Focus::Commit if text(&self.title).trim().is_empty() => {
+                Some("Commit title is required")
+            }
+            Focus::Commit if snapshot.branch.is_empty() => {
+                Some("Check out a branch before committing")
+            }
+            Focus::Commit if files.is_empty() => Some("No changes to commit"),
+            Focus::Commit if !self.stage && !files.iter().any(|f| f.kind == ChangeKind::Staged) => {
+                Some("No staged changes to commit")
+            }
+            Focus::Push if snapshot.branch.is_empty() => Some("Check out a branch before pushing"),
+            Focus::Push if snapshot.push.is_none() => {
+                Some("Configure an upstream or origin for the selected branch")
+            }
+            _ => None,
+        }
+    }
     fn can_focus(&self, focus: Focus) -> bool {
         if self.busy()
             && !self.background_refresh
@@ -925,20 +948,9 @@ impl Panel {
                 .snapshot
                 .as_ref()
                 .is_some_and(|s| !s.branches.is_empty()),
-            Focus::Commit => {
-                !text(&self.title).trim().is_empty()
-                    && self.snapshot.as_ref().is_some_and(|s| {
-                        !s.branch.is_empty()
-                            && s.working
-                                .files
-                                .iter()
-                                .any(|f| self.stage || f.kind == ChangeKind::Staged)
-                    })
+            Focus::Commit | Focus::Push => {
+                !self.file_action_running && self.action_disabled_reason(focus).is_none()
             }
-            Focus::Push => self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| !s.branch.is_empty() && s.push.is_some()),
             Focus::Mr => {
                 self.snapshot
                     .as_ref()
@@ -1101,17 +1113,29 @@ impl Panel {
                 Focus::BranchFiles
             }
         };
-        if self.can_focus(focus) {
-            self.focus = focus;
-            self.activate()?;
+        // Recheck Commit and Push in activate_focus so a rejected retry explains why.
+        if matches!(focus, Focus::Commit | Focus::Push) || self.can_focus(focus) {
+            self.activate_focus(focus)?;
         }
         Ok(())
     }
     fn activate(&mut self) -> Result<()> {
-        if self.busy() {
-            if self.background_refresh {
-                self.pending_activation = self.capture_activation();
+        self.activate_focus(self.focus)
+    }
+    fn activate_focus(&mut self, focus: Focus) -> Result<()> {
+        if self.busy() && !self.background_refresh {
+            return Ok(());
+        }
+        if matches!(focus, Focus::Commit | Focus::Push) {
+            self.dirty = true;
+            if let Some(reason) = self.action_disabled_reason(focus) {
+                self.message = reason.into();
+                return Ok(());
             }
+        }
+        self.focus = focus;
+        if self.background_refresh {
+            self.pending_activation = self.capture_activation();
             return Ok(());
         }
         match self.focus {
@@ -1136,8 +1160,6 @@ impl Panel {
                 if let Some((remote, target)) = self.snapshot.as_ref().and_then(|s| s.push.clone())
                 {
                     self.dialog = Some(Dialog::Push(remote, target));
-                } else {
-                    self.message = "Configure an upstream or origin for the selected branch".into();
                 }
             }
             Focus::Mr => {
@@ -1338,8 +1360,7 @@ impl Panel {
             return Ok(false);
         }
         if key_matches(key, &self.cfg.push_key) {
-            self.focus = Focus::Push;
-            self.activate()?;
+            self.activate_focus(Focus::Push)?;
             return Ok(false);
         }
         if key_matches(key, REFRESH_KEY) {
@@ -1350,8 +1371,7 @@ impl Panel {
             return Ok(false);
         }
         if key_matches(key, COMMIT_KEY) {
-            self.focus = Focus::Commit;
-            self.activate()?;
+            self.activate_focus(Focus::Commit)?;
             return Ok(false);
         }
         if !self.focus.is_editor() && matches!(navigation, Some(KeyCode::Char('m' | '2'))) {
@@ -1452,12 +1472,7 @@ impl Panel {
             }
             Dialog::Push(remote, target) => {
                 if key.code == KeyCode::Enter {
-                    let repo = self.repo.clone();
-                    let remote = remote.clone();
-                    let target = target.clone();
-                    self.work("Pushing…", move || {
-                        Ok(Update::Pushed(repo.push(&remote, &target)?))
-                    });
+                    self.submit_push(remote, target);
                     return Ok(true);
                 }
             }
@@ -1493,6 +1508,14 @@ impl Panel {
             },
         }
         Ok(false)
+    }
+    fn submit_push(&mut self, remote: &str, target: &str) {
+        let repo = self.repo.clone();
+        let remote = remote.to_owned();
+        let target = target.to_owned();
+        self.work("Pushing…", move || {
+            Ok(Update::Pushed(repo.push(&remote, &target)?))
+        });
     }
     fn submit_mr(&mut self, form: &MrDialog) {
         let values: Vec<_> = form.fields.iter().map(text).collect();
@@ -1618,12 +1641,7 @@ impl Panel {
                     close = true;
                 }
                 (Dialog::Push(remote, target), Hit::Submit) => {
-                    let repo = self.repo.clone();
-                    let remote = remote.clone();
-                    let target = target.clone();
-                    self.work("Pushing…", move || {
-                        Ok(Update::Pushed(repo.push(&remote, &target)?))
-                    });
+                    self.submit_push(remote, target);
                     close = true;
                 }
                 (Dialog::Discard(plan), Hit::Submit) if self.discard_visible => {
@@ -3711,6 +3729,163 @@ mod tests {
         panel.snapshot.as_mut().unwrap().working.files[0].kind = ChangeKind::Staged;
         assert!(panel.can_focus(Focus::Commit));
     }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn disabled_commit_and_push_shortcuts_keep_the_draft_and_focus() {
+        let (_root, mut panel) = inline_fixture();
+        panel.focus = Focus::Title;
+        panel.title.insert_str("   ");
+        panel.key(ctrl('s')).unwrap();
+        assert_eq!(panel.message, "Commit title is required");
+        assert_eq!(panel.focus, Focus::Title);
+        assert!(!panel.busy());
+
+        panel.title.insert_str("Draft");
+        panel.stage = false;
+        panel.key(ctrl('s')).unwrap();
+        assert_eq!(panel.message, "No staged changes to commit");
+        assert_eq!(panel.focus, Focus::Title);
+        assert!(!panel.busy());
+
+        panel.key(ctrl('p')).unwrap();
+        assert!(panel.message.contains("Configure an upstream or origin"));
+        assert_eq!(panel.focus, Focus::Title);
+        assert_eq!(text(&panel.title), "   Draft");
+        assert!(panel.dialog.is_none());
+        assert!(!panel.busy());
+
+        // A refresh can disable the button while it still has focus.
+        panel.focus = Focus::Commit;
+        panel.key(KeyCode::Enter.into()).unwrap();
+        assert_eq!(panel.message, "No staged changes to commit");
+        assert!(!panel.busy());
+    }
+
+    #[test]
+    fn busy_actions_do_not_steal_focus_or_queue_invalid_shortcuts() {
+        let mut panel = fixture();
+        panel.focus = Focus::Title;
+        panel.worker = Some(thread::spawn(|| {}));
+        panel.file_action_running = true;
+        assert!(!panel.can_focus(Focus::Push));
+        panel.key(ctrl('p')).unwrap();
+        assert_eq!(panel.focus, Focus::Title);
+        assert!(panel.pending_activation.is_none());
+        panel.file_action_running = false;
+        panel.background_refresh = true;
+        panel.key(ctrl('s')).unwrap();
+        assert_eq!(panel.focus, Focus::Title);
+        assert!(panel.pending_activation.is_none());
+        panel.worker.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn deferred_commit_rechecks_changes_before_restoring_focus() {
+        let (_root, mut panel) = inline_fixture();
+        panel.title.insert_str("Draft");
+        panel.worker = Some(thread::spawn(|| {}));
+        panel.background_refresh = true;
+        panel.key(ctrl('s')).unwrap();
+        assert!(matches!(
+            panel.pending_activation,
+            Some(Activation::Focus(Focus::Commit))
+        ));
+        panel.focus = Focus::Description;
+        panel
+            .sender
+            .send(Ok(Update::Automatic(Some(AutoData::Working(
+                String::new(),
+                crate::git::WorkingTree::default(),
+            )))))
+            .unwrap();
+        panel.receive();
+        assert_eq!(panel.focus, Focus::Description);
+        assert_eq!(panel.message, "No changes to commit");
+        assert!(!panel.busy());
+        assert!(panel.pending_activation.is_none());
+    }
+
+    #[test]
+    fn deferred_push_rechecks_the_destination_after_refresh() {
+        for destination in [None, Some(("origin".into(), "updated".into()))] {
+            let mut panel = fixture();
+            panel.worker = Some(thread::spawn(|| {}));
+            panel.background_refresh = true;
+            panel.focus = Focus::Push;
+            panel.key(KeyCode::Enter.into()).unwrap();
+            assert!(panel.dialog.is_none());
+            panel.focus = Focus::Description;
+            let mut snapshot = fixture_snapshot();
+            snapshot.push = destination.clone();
+            panel
+                .sender
+                .send(Ok(Update::Automatic(Some(AutoData::Snapshot(Box::new(
+                    snapshot,
+                ))))))
+                .unwrap();
+            panel.receive();
+            if let Some((remote, target)) = destination {
+                assert_eq!(panel.focus, Focus::Push);
+                assert!(
+                    matches!(&panel.dialog, Some(Dialog::Push(r, t)) if r == &remote && t == &target)
+                );
+            } else {
+                assert_eq!(panel.focus, Focus::Description);
+                assert!(panel.message.contains("Configure an upstream or origin"));
+                assert!(panel.dialog.is_none());
+            }
+            assert!(!panel.busy());
+        }
+    }
+
+    #[test]
+    fn push_confirmation_by_enter_or_click_submits_the_displayed_destination() {
+        let (_root, mut panel) = inline_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(100, 45)).unwrap();
+        let click = |panel: &mut Panel, matches: fn(&Hit) -> bool| {
+            let rect = panel.hits.iter().find(|(_, hit)| matches(hit)).unwrap().0;
+            panel
+                .mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                })
+                .unwrap();
+        };
+        // No remote is configured: Repo::push rejects the destination before running git push.
+        assert!(panel.repo.remotes().unwrap().is_empty());
+        for mouse in [false, true] {
+            panel.snapshot.as_mut().unwrap().push = Some(("missing".into(), "release".into()));
+            if mouse {
+                terminal.draw(|f| panel.render(f)).unwrap();
+                click(&mut panel, |hit| matches!(hit, Hit::Focus(Focus::Push)));
+            } else {
+                panel.key(ctrl('p')).unwrap();
+            }
+            assert!(
+                matches!(&panel.dialog, Some(Dialog::Push(r, t)) if r == "missing" && t == "release")
+            );
+            assert!(!panel.busy());
+            panel.snapshot.as_mut().unwrap().push = None;
+            if mouse {
+                terminal.draw(|f| panel.render(f)).unwrap();
+                click(&mut panel, |hit| matches!(hit, Hit::Submit));
+            } else {
+                panel.key(KeyCode::Enter.into()).unwrap();
+            }
+            assert!(panel.dialog.is_none());
+            assert_eq!(panel.message, "Pushing…");
+            panel.worker.take().unwrap().join().unwrap();
+            panel.receive();
+            assert_eq!(panel.message, "Unknown remote");
+        }
+    }
+
     #[test]
     fn folded_history_defers_projection_until_opened_at_the_current_width() {
         let mut panel = fixture();
