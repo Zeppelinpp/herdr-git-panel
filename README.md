@@ -7,6 +7,7 @@ A Git sidebar for [Herdr](https://herdr.dev), with searchable branches, commit h
 - **Branch comparison:** defaults to the current local branch. Search local and already fetched remote branches by name to choose another comparison. The panel never fetches automatically.
 - **Working-tree changes:** browse unstaged, staged and untracked files. The selected file's diff appears directly below the file lists.
 - **Review changes:** open a file browser beside a syntax-highlighted diff, switch between unified and side-by-side, and navigate files without closing the popup.
+- **Browse MRs and PRs:** see requests for the checked-out branch, browse recent repository requests and open details by number.
 - **Send selected changes to an agent:** select diff lines and press `p` to choose an available Herdr agent pane in the current workspace.
 - **Committed changes:** see file statistics between the selected comparison branch and the current branch.
 - **Commit history:** browse a colored branch/merge graph. Expand multiple commits independently to inspect their file statistics and diffs. History starts collapsed to leave more room for working-tree changes.
@@ -35,6 +36,9 @@ The panel combines branch selection, working-tree changes, commit controls, inli
 | Expand a commit / focus the selected diff | `Enter` |
 | Open the review popup | `z` / `Shift+Enter` outside text inputs, or `o` from a file list |
 | Switch between files and diff inside the popup | `Tab` / `Shift+Tab` |
+| Switch between Commit and MRs | Click the page tabs or press `1` / `2` outside text inputs; `m` toggles pages |
+| Filter MRs by target branch | `t` to choose, `x` to clear |
+| Go to an MR / PR by number | `g` in the manager, type its number, then `Enter` |
 | Switch between unified and side-by-side in the focused diff | `s` |
 | Select diff lines / choose an agent target | `v`, then arrows / `p` |
 | Commit | `Ctrl+S` |
@@ -140,6 +144,36 @@ While selecting or choosing a target, the diff snapshot stays stable across file
 updates. After an unconfirmed delivery, inspect the target's input and press `r`
 in the picker to reload targets before retrying.
 
+### MR and PR manager
+
+Use the **1 Commit** and **2 MRs** tabs at the top, or press `1` / `2` outside
+text inputs. Switching pages keeps the commit draft, MR selection and filters.
+The icons beside the tabs show up to three requests from the current worktree's
+branch in the same project: **● Open**, **✓ Merged**, **× Closed**.
+
+The MRs page shows the 30 most recently updated requests by default. `Tab`
+switches between the whole repository and the current **source** branch.
+Press `t` or click **Target** to search local and fetched branch names, then use
+arrows and `Enter` to apply. You can also type an exact branch name that has not
+been fetched. Press `x` or choose **All branches** to clear it. GitHub and GitLab
+apply the target filter before the 30-result limit. It works in either scope
+and does not change the Git comparison or push destination.
+
+- `j` / `k` or arrows move; `Enter` or a click opens the selected request.
+- `g` opens **Go to MR number**. Type a positive project number or paste `!42`
+  or `#42`, then press `Enter`. This also works outside the latest 30.
+- Details include status, author, source and target, URL and description.
+  Scroll with `j` / `k`, page keys or the mouse wheel. `Esc` returns one level.
+- `r` refreshes the current list or detail. `Ctrl+R` on the main panel refreshes
+  the branch summary.
+
+The panel uses authenticated, read-only `gh api` or `glab api` requests. It
+queries the branch in the background on opening, changing worktree, branch or
+remote, and after creating an MR. There is no periodic polling. The selected
+push remote takes precedence, then `default_remote`, then the first remote.
+Configure self-hosted domains explicitly in [hosts](#self-hosted-github--gitlab).
+Missing credentials or CLI errors leave local Git actions available.
+
 ### Codex thread titles in the agent sidebar
 
 Codex can publish its thread title through its own terminal. Herdr receives that
@@ -176,7 +210,7 @@ for the interactive title picker.
 
 ## Installation
 
-Requires **Herdr ≥0.9.5**, Git, and macOS or Linux. Creating requests also requires an authenticated `gh` for GitHub or `glab` for GitLab.
+Requires **Herdr ≥0.9.5**, Git, and macOS or Linux. Browsing or creating requests also requires an authenticated `gh` for GitHub or `glab` for GitLab.
 
 ### Install from GitHub
 

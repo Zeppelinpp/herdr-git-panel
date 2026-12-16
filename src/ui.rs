@@ -1,3 +1,5 @@
+mod requests;
+
 use crate::{
     git::{matching_branches, ChangeKind, DiscardPlan, FileStat, Mr, Repo, Snapshot},
     history::{Action as HistoryAction, History, Identity as GraphSelection, RowHit},
@@ -94,6 +96,12 @@ impl ActionBarLayout {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Commit,
+    Requests,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
     Base,
     Title,
@@ -128,6 +136,7 @@ const FOCI: [Focus; 14] = [
 ];
 #[derive(Clone, Debug)]
 enum Hit {
+    Page(Page),
     Focus(Focus),
     BranchRow(usize),
     GraphRow(RowHit),
@@ -206,6 +215,8 @@ pub struct Panel {
     stage: bool,
     message: String,
     last_mr: String,
+    page: Page,
+    requests: Option<requests::Manager>,
     dialog: Option<Dialog>,
     history: History,
     preview: Preview,
@@ -398,6 +409,8 @@ impl Panel {
             stage: true,
             message: String::new(),
             last_mr: String::new(),
+            page: Page::Commit,
+            requests: None,
             dialog: None,
             history: History::default(),
             preview,
@@ -473,6 +486,9 @@ impl Panel {
     }
     fn receive(&mut self) {
         self.dirty |= self.preview.poll();
+        if let Some(manager) = &mut self.requests {
+            self.dirty |= manager.poll();
+        }
         if self.preview_refresh_pending && !self.preview.review_active() {
             self.preview_refresh_pending = false;
             self.refresh_preview();
@@ -528,6 +544,9 @@ impl Panel {
             }
             Ok(Update::Mr(url)) => {
                 self.last_mr = url;
+                if let Some(manager) = &mut self.requests {
+                    manager.after_creation();
+                }
                 self.message = "Merge request created".into();
             }
             Ok(Update::Diff(data)) => {
@@ -625,7 +644,50 @@ impl Panel {
             Ok(Update::Automatic(Some(data)))
         });
     }
+    fn sync_requests(&mut self, snapshot: &Snapshot) {
+        let Some(wake) = self.wake.clone() else {
+            return;
+        };
+        let Some(remote) = requests::Manager::remote(snapshot, &self.cfg) else {
+            self.requests = None;
+            return;
+        };
+        if !self
+            .requests
+            .as_ref()
+            .is_some_and(|m| m.matches(remote, &snapshot.branch))
+        {
+            self.requests = Some(requests::Manager::new(
+                &self.repo,
+                remote,
+                &snapshot.branch,
+                &self.cfg,
+                wake,
+            ));
+        }
+        if let Some(manager) = &mut self.requests {
+            manager.update_branches(snapshot);
+            if self.page == Page::Requests {
+                manager.open();
+            }
+        }
+    }
+
+    fn switch_page(&mut self, page: Page) {
+        if self.page == page || (self.busy() && !self.background_refresh) {
+            return;
+        }
+        self.page = page;
+        if page == Page::Requests {
+            if let Some(manager) = &mut self.requests {
+                manager.open();
+            }
+        }
+        self.dirty = true;
+    }
+
     fn replace_snapshot(&mut self, mut snapshot: Snapshot) {
+        self.sync_requests(&snapshot);
         let history_changed = self.history.replace(std::mem::take(&mut snapshot.graph));
         if self.snapshot.as_ref() == Some(&snapshot) && !history_changed {
             return;
@@ -1222,6 +1284,24 @@ impl Panel {
             }
             return Ok(false);
         }
+        if self.page == Page::Requests {
+            let overlay = self
+                .requests
+                .as_ref()
+                .is_some_and(requests::Manager::has_overlay);
+            if !overlay && (key_matches(key, "1") || key_matches(key, "m")) {
+                self.switch_page(Page::Commit);
+            } else if let Some(manager) = &mut self.requests {
+                if manager.key(key) {
+                    self.switch_page(Page::Commit);
+                }
+            } else if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.switch_page(Page::Commit);
+            } else if key_matches(key, "r") {
+                self.refresh();
+            }
+            return Ok(false);
+        }
         if self.focus == Focus::Diff
             && (self.preview.captures_input()
                 || matches!(key.code, KeyCode::Esc | KeyCode::Char('q')))
@@ -1252,12 +1332,21 @@ impl Panel {
             return Ok(false);
         }
         if key_matches(key, "ctrl+r") {
+            if let Some(manager) = &mut self.requests {
+                manager.refresh_branch();
+            }
             self.refresh();
             return Ok(false);
         }
         if key_matches(key, "ctrl+s") {
             self.focus = Focus::Commit;
             self.activate()?;
+            return Ok(false);
+        }
+        if !matches!(self.focus, Focus::Title | Focus::Description)
+            && (key_matches(key, "m") || key_matches(key, "2"))
+        {
+            self.switch_page(Page::Requests);
             return Ok(false);
         }
         let file_list = matches!(
@@ -1416,6 +1505,28 @@ impl Panel {
         });
     }
     fn mouse(&mut self, mouse: MouseEvent) -> Result<()> {
+        if self.dialog.is_none() {
+            if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                && !self.preview.captures_input()
+                && !self
+                    .requests
+                    .as_ref()
+                    .is_some_and(requests::Manager::has_overlay)
+            {
+                if let Some((_, Hit::Page(page))) = self.hits.iter().find(|(area, hit)| {
+                    matches!(hit, Hit::Page(_)) && area.contains((mouse.column, mouse.row).into())
+                }) {
+                    self.switch_page(*page);
+                    return Ok(());
+                }
+            }
+            if self.page == Page::Requests {
+                if let Some(manager) = &mut self.requests {
+                    manager.mouse(mouse);
+                }
+                return Ok(());
+            }
+        }
         if self.dialog.is_none()
             && (self.preview_area.contains((mouse.column, mouse.row).into())
                 || self.preview.captures_input())
@@ -1640,6 +1751,10 @@ impl Panel {
                         }
                         _ => (),
                     }
+                } else if self.page == Page::Requests {
+                    if let Some(manager) = &mut self.requests {
+                        manager.paste(&value);
+                    }
                 } else if !self.busy() || self.background_refresh {
                     match self.focus {
                         Focus::Title => {
@@ -1673,9 +1788,6 @@ impl Panel {
     }
     fn render_contents(&mut self, frame: &mut Frame) {
         self.discard_visible = false;
-        if !self.can_focus(self.focus) {
-            self.change_focus(false);
-        }
         self.hits.clear();
         let area = frame.area();
         if area.width < 26 || area.height < 22 {
@@ -1688,20 +1800,12 @@ impl Panel {
             self.theme.apply(frame.buffer_mut());
             return;
         }
-        let link = self.mr_link_label();
-        let action_height = ActionBarLayout::new(area, ACTION_LABELS, link.as_deref()).height;
-        let outer = Layout::vertical([
+        let [title, nav, body] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Length(action_height),
-            Constraint::Length(2),
-            Constraint::Min(6),
-            Constraint::Length(1),
+            Constraint::Min(0),
         ])
-        .split(area);
+        .areas(area);
         let name = self
             .repo
             .path
@@ -1723,8 +1827,74 @@ impl Panel {
                 }
             ))
             .style(BOLD),
-            outer[0],
+            title,
         );
+        let mut x = nav.x;
+        for (page, label) in [(Page::Commit, " 1 Commit "), (Page::Requests, " 2 MRs ")] {
+            let tab = Rect::new(x, nav.y, label.len() as u16, 1);
+            let style = if self.page == page {
+                NAVIGATION.add_modifier(Modifier::BOLD)
+            } else {
+                DIM
+            };
+            frame.render_widget(Line::styled(label, style), tab);
+            self.hits.push((tab, Hit::Page(page)));
+            x = tab.right();
+        }
+        if let Some(manager) = &self.requests {
+            frame.render_widget(
+                manager.branch_status(),
+                Rect::new(x, nav.y, nav.right() - x, 1),
+            );
+        }
+        match self.page {
+            Page::Commit => self.render_commit(frame, body),
+            Page::Requests => {
+                if let Some(manager) = &mut self.requests {
+                    manager.render(frame, body);
+                } else {
+                    let message = if self.snapshot.is_none() {
+                        self.message.as_str()
+                    } else {
+                        "Configure a Git remote to browse MRs · r refresh"
+                    };
+                    frame.render_widget(
+                        Paragraph::new(message)
+                            .wrap(Wrap { trim: false })
+                            .style(DIM),
+                        body,
+                    );
+                }
+            }
+        }
+        if let Some(mut dialog) = self.dialog.take() {
+            self.render_dialog(frame, &mut dialog);
+            self.dialog = Some(dialog);
+        }
+        self.theme.apply(frame.buffer_mut());
+    }
+
+    fn render_commit(&mut self, frame: &mut Frame, area: Rect) {
+        if !self.can_focus(self.focus) {
+            self.change_focus(false);
+        }
+        let link = self.mr_link_label();
+        let action_height = ActionBarLayout::new(area, ACTION_LABELS, link.as_deref()).height;
+        let outer = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(3),
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(action_height),
+            Constraint::Length(if self.message.is_empty() && self.watch_notice.is_none() {
+                1
+            } else {
+                2
+            }),
+            Constraint::Min(6),
+            Constraint::Length(1),
+        ])
+        .split(area);
         let base = self
             .snapshot
             .as_ref()
@@ -1738,27 +1908,27 @@ impl Panel {
             } else {
                 NORMAL
             }),
-            outer[1],
+            outer[0],
         );
         if self.can_focus(Focus::Base) {
-            self.hits.push((outer[1], Hit::Focus(Focus::Base)));
+            self.hits.push((outer[0], Hit::Focus(Focus::Base)));
         }
         paint_input(
             frame,
-            outer[2],
+            outer[1],
             &mut self.title,
             "Title",
             self.focus == Focus::Title,
         );
         paint_input(
             frame,
-            outer[3],
+            outer[2],
             &mut self.description,
             "Description",
             self.focus == Focus::Description,
         );
-        self.hits.push((outer[2], Hit::Focus(Focus::Title)));
-        self.hits.push((outer[3], Hit::Focus(Focus::Description)));
+        self.hits.push((outer[1], Hit::Focus(Focus::Title)));
+        self.hits.push((outer[2], Hit::Focus(Focus::Description)));
         frame.render_widget(
             Paragraph::new(format!(
                 "[{}] Stage all changes",
@@ -1769,10 +1939,10 @@ impl Panel {
             } else {
                 NORMAL
             }),
-            outer[4],
+            outer[3],
         );
-        self.hits.push((outer[4], Hit::Focus(Focus::Stage)));
-        let actions = ActionBarLayout::new(outer[5], ACTION_LABELS, link.as_deref());
+        self.hits.push((outer[3], Hit::Focus(Focus::Stage)));
+        let actions = ActionBarLayout::new(outer[4], ACTION_LABELS, link.as_deref());
         for ((rect, focus), title) in actions
             .buttons
             .into_iter()
@@ -1836,9 +2006,9 @@ impl Panel {
         };
         frame.render_widget(
             Paragraph::new(info).wrap(Wrap { trim: false }).style(DIM),
-            outer[6],
+            outer[5],
         );
-        self.render_history(frame, outer[7]);
+        self.render_history(frame, outer[6]);
         let hint = if self.focus == Focus::WorkingFiles {
             "Space stage/unstage  d discard  j/k move  Tab jump  Enter diff".to_string()
         } else {
@@ -1847,12 +2017,7 @@ impl Panel {
                 self.cfg.push_key
             )
         };
-        footer(frame, outer[8], &hint);
-        if let Some(mut dialog) = self.dialog.take() {
-            self.render_dialog(frame, &mut dialog);
-            self.dialog = Some(dialog);
-        }
-        self.theme.apply(frame.buffer_mut());
+        footer(frame, outer[7], &hint);
     }
     fn ensure_files(&mut self) {
         if self.file_cache.valid {
@@ -2687,11 +2852,15 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(60, 40)).unwrap();
         panel.draw_pending(&mut terminal).unwrap();
         let mut clipboard = Vec::new();
+        let row = dump(&terminal)
+            .iter()
+            .position(|line| line.starts_with("Compare:"))
+            .unwrap() as u16;
         let mouse = |kind, column| {
             Event::Mouse(MouseEvent {
                 kind,
                 column,
-                row: 1,
+                row,
                 modifiers: KeyModifiers::NONE,
             })
         };
@@ -3403,6 +3572,48 @@ mod tests {
         );
         assert!(panel.history.folded());
     }
+    #[test]
+    fn pages_preserve_the_editor_and_keep_mr_input_out_of_the_draft() {
+        let mut panel = fixture();
+        let mut terminal = Terminal::new(TestBackend::new(56, 30)).unwrap();
+        panel.focus = Focus::Title;
+        for ch in "release 12m".chars() {
+            panel.key(KeyCode::Char(ch).into()).unwrap();
+        }
+        assert_eq!(panel.page, Page::Commit);
+        terminal.draw(|f| panel.render(f)).unwrap();
+        let tab = panel
+            .hits
+            .iter()
+            .find(|(_, hit)| matches!(hit, Hit::Page(Page::Requests)))
+            .unwrap()
+            .0;
+        panel
+            .mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tab.x,
+                row: tab.y,
+                modifiers: KeyModifiers::NONE,
+            })
+            .unwrap();
+        assert_eq!(panel.page, Page::Requests);
+        assert!(panel.dialog.is_none());
+        panel.handle_event(Event::Paste("keep out".into())).unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        let screen = dump(&terminal).join("\n");
+        assert!(screen.contains("1 Commit") && screen.contains("2 MRs"));
+        assert!(!screen.contains("Compare:"));
+        panel.key(KeyCode::Char('1').into()).unwrap();
+        assert_eq!(panel.page, Page::Commit);
+        assert_eq!(panel.focus, Focus::Title);
+        assert_eq!(text(&panel.title), "release 12m");
+        panel.focus = Focus::Base;
+        panel.key(KeyCode::Char('2').into()).unwrap();
+        assert_eq!(panel.page, Page::Requests);
+        panel.key(KeyCode::Esc.into()).unwrap();
+        assert_eq!(panel.page, Page::Commit);
+    }
+
     #[test]
     fn tab_skips_empty_lists_and_unavailable_commit() {
         let mut panel = fixture();

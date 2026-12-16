@@ -4,7 +4,7 @@ use crate::{
     git::DiffSource,
     host::{DiffData, SelectionDelivery},
     review::{Delivery, Progress},
-    theme::NAVIGATION,
+    theme::{shortcut_hint, NAVIGATION},
 };
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -20,7 +20,6 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
 };
-use unicode_width::UnicodeWidthStr;
 
 enum Loaded {
     Context(PreparedContext),
@@ -607,22 +606,6 @@ impl Viewer {
             delivery.render(frame, area);
         }
     }
-}
-
-fn shortcut_hint(shortcuts: &[&str], width: u16) -> String {
-    let mut remaining = usize::from(width);
-    let mut hint = String::new();
-    for shortcut in shortcuts {
-        let separator = if hint.is_empty() { "" } else { "  " };
-        let cells = separator.len() + shortcut.width();
-        if cells > remaining {
-            break;
-        }
-        hint.push_str(separator);
-        hint.push_str(shortcut);
-        remaining -= cells;
-    }
-    hint
 }
 
 fn render_line(

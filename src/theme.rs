@@ -10,6 +10,24 @@ use ratatui::{
 use std::{collections::BTreeMap, env, fs, path::PathBuf};
 use toml_edit::{DocumentMut, Item};
 
+use unicode_width::UnicodeWidthStr;
+
+pub(crate) fn shortcut_hint(shortcuts: &[&str], width: u16) -> String {
+    let mut remaining = usize::from(width);
+    let mut hint = String::new();
+    for shortcut in shortcuts {
+        let separator = if hint.is_empty() { "" } else { "  " };
+        let cells = separator.len() + shortcut.width();
+        if cells > remaining {
+            break;
+        }
+        hint.push_str(separator);
+        hint.push_str(shortcut);
+        remaining -= cells;
+    }
+    hint
+}
+
 // Blue in a selected background denotes the host-accent navigation fill.
 // It is resolved to the inherited palette before reaching the terminal.
 pub const NAVIGATION: Style = Style::new()
