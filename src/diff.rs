@@ -5,6 +5,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use unicode_width::UnicodeWidthChar;
 
@@ -12,6 +13,19 @@ const EXPAND_LINES: usize = 20;
 const DEFAULT_CONTEXT_LINES: usize = 5;
 const EMPHASIS_LIMIT: usize = 4096;
 const NO_FINAL_NEWLINE: &str = " [no final newline]";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffMode {
+    #[default]
+    Unified,
+    SideBySide,
+}
+
+pub(crate) enum Row {
+    Full(Line<'static>),
+    Split(Line<'static>, Line<'static>),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExpandResult {
@@ -47,9 +61,49 @@ struct Gap {
     bottom: usize,
 }
 
+// Git emits deletions followed by insertions between context lines. Keep the
+// split point so folding or switching layouts never scans the changed text.
+#[derive(Debug, Default)]
+struct Changes {
+    lines: Vec<Code>,
+    deletions: usize,
+}
+
+impl Changes {
+    fn height(&self, mode: DiffMode) -> usize {
+        match mode {
+            DiffMode::Unified => self.lines.len(),
+            DiffMode::SideBySide => self.deletions.max(self.lines.len() - self.deletions),
+        }
+    }
+
+    fn pair(&self, offset: usize) -> (Option<&Code>, Option<&Code>) {
+        let (old, new) = self.lines.split_at(self.deletions);
+        (old.get(offset), new.get(offset))
+    }
+
+    fn offset_for(&self, mode: DiffMode, target: usize, new_side: bool) -> Option<usize> {
+        let (old, new) = self.lines.split_at(self.deletions);
+        let (side, first) = if new_side {
+            (new, new.first()?.new?)
+        } else {
+            (old, old.first()?.old?)
+        };
+        let offset = target.checked_sub(first)?;
+        if offset >= side.len() {
+            return None;
+        }
+        Some(if new_side && mode == DiffMode::Unified {
+            self.deletions + offset
+        } else {
+            offset
+        })
+    }
+}
+
 #[derive(Debug)]
 enum Block {
-    Changes(Vec<Code>),
+    Changes(Changes),
     Gap(Gap),
 }
 
@@ -132,6 +186,7 @@ pub struct PreparedContext {
 
 #[derive(Debug)]
 pub struct Document {
+    mode: DiffMode,
     blocks: Vec<Block>,
     // Only lines already present in the patch are stored here. Gaps in the
     // original file never allocate one object per hidden line.
@@ -146,8 +201,14 @@ pub struct Document {
 }
 
 impl Document {
-    pub fn new(patch: &str) -> Self {
+    #[cfg(test)]
+    fn new(patch: &str) -> Self {
+        Self::with_mode(patch, DiffMode::Unified)
+    }
+
+    pub fn with_mode(patch: &str, mode: DiffMode) -> Self {
         let mut document = Self {
+            mode,
             blocks: Vec::new(),
             known: Vec::new(),
             source: None,
@@ -211,13 +272,14 @@ impl Document {
                     document.known.push(code);
                     last_code = Some((None, document.known.len() - 1));
                 } else {
-                    match document.blocks.last_mut() {
-                        Some(Block::Changes(lines)) => lines.push(code),
-                        _ => document.blocks.push(Block::Changes(vec![code])),
+                    if !matches!(document.blocks.last(), Some(Block::Changes(_))) {
+                        document.blocks.push(Block::Changes(Changes::default()));
                     }
                     let block = document.blocks.len() - 1;
-                    if let Block::Changes(lines) = &document.blocks[block] {
-                        last_code = Some((Some(block), lines.len() - 1));
+                    if let Block::Changes(changes) = &mut document.blocks[block] {
+                        last_code = Some((Some(block), changes.lines.len()));
+                        changes.deletions += usize::from(kind == Kind::Delete);
+                        changes.lines.push(code);
                     }
                 }
                 if consumes_old {
@@ -233,8 +295,8 @@ impl Document {
             } else if line == "\\ No newline at end of file" {
                 match last_code {
                     Some((Some(block), index)) => {
-                        if let Block::Changes(lines) = &mut document.blocks[block] {
-                            lines[index].no_final_newline = true;
+                        if let Block::Changes(changes) = &mut document.blocks[block] {
+                            changes.lines[index].no_final_newline = true;
                         }
                     }
                     Some((None, index)) => document.known[index].no_final_newline = true,
@@ -273,15 +335,15 @@ impl Document {
             }
         }
         for block in &mut document.blocks {
-            if let Block::Changes(lines) = block {
-                compute_emphasis(lines);
+            if let Block::Changes(changes) = block {
+                compute_emphasis(&mut changes.lines, changes.deletions);
             }
         }
         document.max_columns = document
             .known
             .iter()
             .chain(document.blocks.iter().flat_map(|block| match block {
-                Block::Changes(lines) => lines.iter(),
+                Block::Changes(changes) => changes.lines.iter(),
                 Block::Gap(_) => [].iter(),
             }))
             .map(|code| {
@@ -368,7 +430,7 @@ impl Document {
             .known
             .iter()
             .chain(self.blocks.iter().flat_map(|block| match block {
-                Block::Changes(lines) => lines.iter(),
+                Block::Changes(changes) => changes.lines.iter(),
                 Block::Gap(_) => [].iter(),
             }))
         {
@@ -409,10 +471,31 @@ impl Document {
         &self.metadata
     }
 
-    /// Includes the fixed two-number gutter in `viewport_width`. Width was
-    /// computed while preparing content, so clamping never scans source text.
+    pub fn mode(&self) -> DiffMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: DiffMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.rebuild();
+        }
+    }
+
+    // Reserve one cell for the divider. Both sides pan by the same amount.
+    pub fn column_width(&self, width: u16) -> u16 {
+        match self.mode {
+            DiffMode::Unified => width,
+            DiffMode::SideBySide => width.saturating_sub(1) / 2,
+        }
+    }
+
     pub fn horizontal_limit(&self, viewport_width: u16) -> usize {
-        let available = usize::from(viewport_width).saturating_sub(self.gutter_digits * 2 + 4);
+        let gutter = match self.mode {
+            DiffMode::Unified => self.gutter_digits * 2 + 4,
+            DiffMode::SideBySide => self.gutter_digits + 3,
+        };
+        let available = usize::from(self.column_width(viewport_width)).saturating_sub(gutter);
         self.max_columns.saturating_sub(available)
     }
 
@@ -445,9 +528,18 @@ impl Document {
     pub fn source_line(&self, index: usize) -> Option<(Option<usize>, Option<usize>)> {
         let projection = self.locate(index)?;
         match (&self.blocks[projection.block], &projection.kind) {
-            (Block::Changes(lines), ProjectionKind::Changes) => {
-                let code = &lines[index - projection.start];
-                Some((code.old, code.new))
+            (Block::Changes(changes), ProjectionKind::Changes) => {
+                let offset = index - projection.start;
+                match self.mode {
+                    DiffMode::Unified => {
+                        let code = &changes.lines[offset];
+                        Some((code.old, code.new))
+                    }
+                    DiffMode::SideBySide => {
+                        let (old, new) = changes.pair(offset);
+                        Some((old.and_then(|line| line.old), new.and_then(|line| line.new)))
+                    }
+                }
             }
             (Block::Gap(gap), kind) => {
                 let offset = match kind {
@@ -484,10 +576,8 @@ impl Document {
             };
             for projection in &self.projection {
                 match (&self.blocks[projection.block], &projection.kind) {
-                    (Block::Changes(lines), ProjectionKind::Changes) => {
-                        if let Some(offset) = lines.iter().position(|code| {
-                            (if new_side { code.new } else { code.old }) == Some(target)
-                        }) {
+                    (Block::Changes(changes), ProjectionKind::Changes) => {
+                        if let Some(offset) = changes.offset_for(self.mode, target, new_side) {
                             return Some(projection.start + offset);
                         }
                     }
@@ -549,36 +639,72 @@ impl Document {
             .is_some_and(|index| self.known[index].no_final_newline)
     }
 
-    pub fn line(&self, index: usize, horizontal: usize, width: u16) -> Line<'static> {
-        let Some(projection) = self.locate(index) else {
-            return Line::styled(self.message.clone(), Style::new().fg(Color::Gray));
+    #[cfg(test)]
+    fn line(&self, index: usize, horizontal: usize, width: u16) -> Line<'static> {
+        let Row::Full(line) = self.row(index, horizontal, width) else {
+            panic!("expected a unified diff");
         };
+        line
+    }
+
+    pub fn row(&self, index: usize, horizontal: usize, width: u16) -> Row {
+        let Some(projection) = self.locate(index) else {
+            return Row::Full(Line::styled(
+                self.message.clone(),
+                Style::new().fg(Color::Gray),
+            ));
+        };
+        let width = self.column_width(width);
         match (&self.blocks[projection.block], &projection.kind) {
-            (Block::Changes(lines), ProjectionKind::Changes) => {
-                let code = &lines[index - projection.start];
-                self.code_line(
-                    code.old,
-                    code.new,
-                    code.kind,
-                    &code.text,
-                    code.emphasis.as_ref(),
-                    code.no_final_newline,
-                    horizontal,
-                    width,
-                )
+            (Block::Changes(changes), ProjectionKind::Changes) => {
+                let offset = index - projection.start;
+                let render = |code: &Code| {
+                    self.code_line(
+                        code.old,
+                        code.new,
+                        code.kind,
+                        &code.text,
+                        code.emphasis.as_ref(),
+                        code.no_final_newline,
+                        horizontal,
+                        width,
+                    )
+                };
+                match self.mode {
+                    DiffMode::Unified => Row::Full(render(&changes.lines[offset])),
+                    DiffMode::SideBySide => {
+                        let (old, new) = changes.pair(offset);
+                        Row::Split(
+                            old.map(render).unwrap_or_default(),
+                            new.map(render).unwrap_or_default(),
+                        )
+                    }
+                }
             }
             (Block::Gap(gap), ProjectionKind::Context { start }) => {
                 let offset = start + index - projection.start;
-                self.code_line(
-                    Some(gap.old + offset),
-                    Some(gap.new + offset),
-                    Kind::Context,
-                    self.context_line(gap.new + offset).unwrap_or(""),
-                    None,
-                    self.context_no_final_newline(gap.new + offset),
-                    horizontal,
-                    width,
-                )
+                let old = gap.old + offset;
+                let new = gap.new + offset;
+                let text = self.context_line(new).unwrap_or("");
+                let no_final_newline = self.context_no_final_newline(new);
+                let render = |old, new| {
+                    self.code_line(
+                        old,
+                        new,
+                        Kind::Context,
+                        text,
+                        None,
+                        no_final_newline,
+                        horizontal,
+                        width,
+                    )
+                };
+                match self.mode {
+                    DiffMode::Unified => Row::Full(render(Some(old), Some(new))),
+                    DiffMode::SideBySide => {
+                        Row::Split(render(Some(old), None), render(None, Some(new)))
+                    }
+                }
             }
             (Block::Gap(gap), ProjectionKind::Fold) => {
                 let count = gap.len.map(|len| len.saturating_sub(gap.top + gap.bottom));
@@ -588,12 +714,12 @@ impl Document {
                     ),
                     None => "  ⋯ remaining unchanged lines  [Enter to load]".into(),
                 };
-                Line::styled(
+                Row::Full(Line::styled(
                     text,
                     Style::new().fg(Color::Gray).add_modifier(Modifier::DIM),
-                )
+                ))
             }
-            _ => Line::default(),
+            _ => Row::Full(Line::default()),
         }
     }
 
@@ -615,12 +741,18 @@ impl Document {
             Kind::Delete => '-',
             Kind::Insert => '+',
         };
-        let gutter = format!(
-            "{:>digits$} {:>digits$} {marker} ",
-            old.map(|no| no.to_string()).unwrap_or_default(),
-            new.map(|no| no.to_string()).unwrap_or_default()
-        );
-        let gutter_width = digits * 2 + 4;
+        let gutter = match self.mode {
+            DiffMode::Unified => format!(
+                "{:>digits$} {:>digits$} {marker} ",
+                old.map(|no| no.to_string()).unwrap_or_default(),
+                new.map(|no| no.to_string()).unwrap_or_default()
+            ),
+            DiffMode::SideBySide => {
+                let number = old.or(new).expect("a code line has a source number");
+                format!("{number:>digits$} {marker} ")
+            }
+        };
+        let gutter_width = gutter.len();
         let color = match kind {
             Kind::Context => Color::Reset,
             Kind::Delete => Color::Red,
@@ -850,7 +982,7 @@ impl Document {
                 }
             };
             match content {
-                Block::Changes(lines) => push(ProjectionKind::Changes, lines.len()),
+                Block::Changes(changes) => push(ProjectionKind::Changes, changes.height(self.mode)),
                 Block::Gap(gap) => {
                     if let Some(len) = gap.len {
                         if gap.top + gap.bottom == len {
@@ -923,11 +1055,7 @@ fn safe_text(text: &str) -> String {
 
 // A bounded, linear comparison highlights the edited portion of paired lines.
 // Very long lines or differently sized blocks retain ordinary diff colors.
-fn compute_emphasis(lines: &mut [Code]) {
-    let split = lines
-        .iter()
-        .position(|line| line.kind == Kind::Insert)
-        .unwrap_or(lines.len());
+fn compute_emphasis(lines: &mut [Code], split: usize) {
     if split == 0 || split * 2 != lines.len() || split > 128 {
         return;
     }
@@ -966,6 +1094,35 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn split_rows_align_uneven_replacements_and_keep_source_coordinates() {
+        let patch = "@@ -1,5 +1,5 @@\n one\n-old2\n-old3\n+new2\n same\n-old5\n+new4\n+new5\n";
+        let document = Document::with_mode(patch, DiffMode::SideBySide);
+        let expected = [
+            (Some(1), Some(1)),
+            (Some(2), Some(2)),
+            (Some(3), None),
+            (Some(4), Some(3)),
+            (Some(5), Some(4)),
+            (None, Some(5)),
+        ];
+        for (row, (old, new)) in expected.into_iter().enumerate() {
+            assert_eq!(document.source_line(row), Some((old, new)));
+            if old.is_some() {
+                assert_eq!(document.row_for_source(old, None), Some(row));
+            }
+            if new.is_some() {
+                assert_eq!(document.row_for_source(None, new), Some(row));
+            }
+        }
+        assert!(document.is_fold(6));
+        assert_eq!(document.next_change(1, true), Some(4));
+        assert_eq!(document.next_change(4, false), Some(1));
+        assert_eq!(document.selected_line_range(5, 1).unwrap(), (2, 5));
+        assert_eq!(document.selected_line_range(2, 3).unwrap(), (3, 3));
+        assert!(document.selected_line_range(2, 2).is_err());
     }
 
     #[test]

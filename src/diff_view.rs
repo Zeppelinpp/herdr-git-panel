@@ -1,6 +1,6 @@
 //! Shared diff rendering and interaction for inline previews and popup views.
 use crate::{
-    diff::{Document, ExpandResult, PreparedContext},
+    diff::{DiffMode, Document, ExpandResult, PreparedContext, Row},
     git::DiffSource,
     host::{DiffData, SelectionDelivery},
     review::{Delivery, Progress},
@@ -20,6 +20,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
 };
+use unicode_width::UnicodeWidthStr;
 
 enum Loaded {
     Context(PreparedContext),
@@ -34,11 +35,11 @@ struct ReadyDiff {
 }
 
 impl ReadyDiff {
-    fn new(data: DiffData) -> Self {
+    fn new(data: DiffData, mode: DiffMode) -> Self {
         Self {
             patch_identity: patch_identity(&data.patch),
             title: data.title,
-            doc: Document::new(&data.patch),
+            doc: Document::with_mode(&data.patch, mode),
             source: data.source,
         }
     }
@@ -76,12 +77,13 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
-    pub(crate) fn new(data: DiffData, wake: Option<SyncSender<()>>) -> Self {
+    pub(crate) fn new(data: DiffData, mode: DiffMode, wake: Option<SyncSender<()>>) -> Self {
+        let ready = ReadyDiff::new(data, mode);
         Self {
-            patch_identity: patch_identity(&data.patch),
-            title: data.title,
-            doc: Document::new(&data.patch),
-            source: data.source,
+            patch_identity: ready.patch_identity,
+            title: ready.title,
+            doc: ready.doc,
+            source: ready.source,
             top: 0,
             cursor: 0,
             horizontal: 0,
@@ -176,6 +178,7 @@ impl Viewer {
             return;
         }
         let screen_row = self.cursor.saturating_sub(self.top);
+        next.doc.set_mode(self.doc.mode());
         next.cursor = self
             .doc
             .source_line(self.cursor)
@@ -206,11 +209,12 @@ impl Viewer {
             "Loading context…"
         }
         .into();
+        let mode = self.doc.mode();
         thread::spawn(move || {
             let result = if refresh {
                 source
                     .reload()
-                    .map(|data| Loaded::Refresh(Box::new(ReadyDiff::new(data))))
+                    .map(|data| Loaded::Refresh(Box::new(ReadyDiff::new(data, mode))))
             } else {
                 source
                     .load_context()
@@ -283,7 +287,9 @@ impl Viewer {
                 let position = self.doc.source_line(self.cursor);
                 let screen_row = self.cursor.saturating_sub(self.top);
                 self.title = data.title;
+                let mode = self.doc.mode();
                 self.doc = data.doc;
+                self.doc.set_mode(mode);
                 self.source = data.source;
                 self.patch_identity = data.patch_identity;
                 self.pending = None;
@@ -336,6 +342,25 @@ impl Viewer {
         self.clamp();
     }
 
+    fn toggle_mode(&mut self) {
+        let cursor = self.doc.source_line(self.cursor);
+        let pending = self
+            .pending
+            .and_then(|request| self.doc.source_line(request.row));
+        self.doc.set_mode(match self.doc.mode() {
+            DiffMode::Unified => DiffMode::SideBySide,
+            DiffMode::SideBySide => DiffMode::Unified,
+        });
+        if let (Some(request), Some((old, new))) = (&mut self.pending, pending) {
+            if let Some(row) = self.doc.row_for_source(old, new) {
+                request.row = row;
+            }
+        }
+        if let Some(row) = cursor.and_then(|(old, new)| self.doc.row_for_source(old, new)) {
+            self.anchor(row);
+        }
+    }
+
     fn expand(&mut self, bottom: bool, all: bool) {
         match self.doc.toggle(self.cursor, bottom, all) {
             ExpandResult::Changed { anchor } => self.anchor(anchor),
@@ -370,6 +395,9 @@ impl Viewer {
                 } else {
                     Some(self.cursor)
                 };
+            }
+            KeyCode::Char('s') if key.modifiers.is_empty() && !self.review_active() => {
+                self.toggle_mode();
             }
             KeyCode::Char('p') => self.open_delivery(),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
@@ -503,60 +531,119 @@ impl Viewer {
             if index >= self.doc.len() {
                 break;
             }
-            let mut line = self
-                .doc
-                .line(index, self.horizontal, self.body.width.saturating_sub(1));
-            if focused
+            let width = self.body.width.saturating_sub(1);
+            let row = self.doc.row(index, self.horizontal, width);
+            let area = Rect::new(self.body.x, self.body.y + screen, self.body.width, 1);
+            let selected = focused
                 && self.selection.is_some_and(|anchor| {
                     (anchor.min(self.cursor)..=anchor.max(self.cursor)).contains(&index)
-                })
-            {
-                line = line.style(NAVIGATION);
-                for span in &mut line.spans {
-                    span.style = span.style.patch(NAVIGATION);
+                });
+            let cursor = focused && index == self.cursor;
+            match row {
+                Row::Full(line) => render_line(frame, area, line, selected, Some(cursor)),
+                Row::Split(old, new) => {
+                    let left = (self.doc.column_width(width) + 1).min(area.width);
+                    let divider = area.x + left;
+                    render_line(
+                        frame,
+                        Rect {
+                            width: left,
+                            ..area
+                        },
+                        old,
+                        selected,
+                        Some(cursor),
+                    );
+                    if divider < area.right() {
+                        frame.render_widget(
+                            Line::styled("│", Style::new().fg(Color::DarkGray)),
+                            Rect::new(divider, area.y, 1, 1),
+                        );
+                        let right = Rect::new(divider + 1, area.y, area.right() - divider - 1, 1);
+                        render_line(frame, right, new, selected, None);
+                    }
                 }
             }
-            if focused && index == self.cursor {
-                // A gutter cursor leaves diff backgrounds and token colors intact.
-                line.spans.insert(
-                    0,
-                    ratatui::text::Span::styled("›", Style::new().fg(Color::Blue)),
-                );
-            } else {
-                line.spans.insert(0, ratatui::text::Span::raw(" "));
-            }
-            let style = line.style;
-            frame.render_widget(
-                Paragraph::new(line).style(style),
-                Rect::new(self.body.x, self.body.y + screen, self.body.width, 1),
-            );
         }
         frame.render_widget(
             Paragraph::new(self.status.as_str()).style(Style::new().fg(Color::Yellow)),
             rows[3],
         );
-        let hint = if self.selection.is_some() {
-            "↑↓ extend selection  p send to agent  v/Esc cancel selection"
+        let layout = match self.doc.mode() {
+            DiffMode::Unified => "s split",
+            DiffMode::SideBySide => "s unified",
+        };
+        let close = if embedded { "Esc files" } else { "q close" };
+        let shortcuts: &[&str] = if self.selection.is_some() {
+            &["↑↓ extend", "p send to agent", "v/Esc cancel"]
         } else if self.doc.is_empty() {
-            "r refresh  q close"
-        } else if area.width >= 100 {
-            "↑↓ move  ←→ pan  v select  p agent  Enter expand  t/b edges  a all  Space fold  [ ] changes  r refresh  q close"
+            &["r refresh", close]
         } else {
-            "v select  p agent  Enter expand  a all  Space fold  r refresh  q close"
+            &[
+                layout,
+                "←→ pan",
+                "v select",
+                "p agent",
+                "Enter expand",
+                "[ ] changes",
+                "Space fold",
+                "r refresh",
+                close,
+                "↑↓ move",
+                "t/b edges",
+                "a all",
+            ]
         };
-        let hint = if embedded {
-            hint.replace("q close", "Esc files")
-        } else {
-            hint.to_string()
-        };
+        let hint = shortcut_hint(shortcuts, area.width);
         frame.render_widget(
-            Paragraph::new(Line::raw(hint)).style(Style::new().fg(Color::Gray)),
+            Paragraph::new(hint).style(Style::new().fg(Color::Gray)),
             rows[4],
         );
         if let Some(delivery) = &mut self.delivery {
             delivery.render(frame, area);
         }
     }
+}
+
+fn shortcut_hint(shortcuts: &[&str], width: u16) -> String {
+    let mut remaining = usize::from(width);
+    let mut hint = String::new();
+    for shortcut in shortcuts {
+        let separator = if hint.is_empty() { "" } else { "  " };
+        let cells = separator.len() + shortcut.width();
+        if cells > remaining {
+            break;
+        }
+        hint.push_str(separator);
+        hint.push_str(shortcut);
+        remaining -= cells;
+    }
+    hint
+}
+
+fn render_line(
+    frame: &mut Frame,
+    area: Rect,
+    mut line: Line<'static>,
+    selected: bool,
+    cursor: Option<bool>,
+) {
+    if selected {
+        line = line.style(NAVIGATION);
+        for span in &mut line.spans {
+            span.style = span.style.patch(NAVIGATION);
+        }
+    }
+    // The right column shares the left column's gutter cursor.
+    if let Some(active) = cursor {
+        let marker = if active { "›" } else { " " };
+        line.spans.insert(
+            0,
+            ratatui::text::Span::styled(marker, Style::new().fg(Color::Blue)),
+        );
+    }
+    let style = line.style;
+    frame.render_widget(Paragraph::new(line).style(style), area);
 }
 
 #[cfg(test)]
@@ -587,7 +674,7 @@ mod tests {
 
     #[test]
     fn empty_diff_is_a_navigation_edge_in_either_direction() {
-        let viewer = Viewer::new(data(String::new()), None);
+        let viewer = Viewer::new(data(String::new()), DiffMode::Unified, None);
         assert!(viewer.at_navigation_edge(false));
         assert!(viewer.at_navigation_edge(true));
     }
@@ -625,7 +712,7 @@ mod tests {
 
     fn fixture() -> Viewer {
         let patch = "@@ -26,11 +26,11 @@\n line26\n line27\n line28\n line29\n line30\n-old31\n+new31\n line32\n line33\n line34\n line35\n line36\n";
-        Viewer::new(data(patch.into()), None)
+        Viewer::new(data(patch.into()), DiffMode::Unified, None)
     }
 
     fn context() -> String {
@@ -649,6 +736,87 @@ mod tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    #[test]
+    fn split_view_draws_independent_columns_and_full_width_folds() {
+        let patch = "@@ -1,4 +1,3 @@\n before\n-old\n-removed\n+new\n after\n";
+        let mut viewer = Viewer::new(data(patch.into()), DiffMode::SideBySide, None);
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        draw(&mut viewer, &mut terminal);
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..60).map(|x| buffer[(x, y)].symbol()).collect() };
+        let first = viewer.body.y;
+        assert!(row(first).contains("1   before"));
+        assert!(row(first).contains("│   1   before"));
+        assert!(row(first + 1).contains("2 - old"));
+        assert!(row(first + 1).contains("│   2 + new"));
+        assert_eq!(buffer[(29, first + 1)].bg, Color::Red);
+        assert_eq!(buffer[(31, first + 1)].bg, Color::Green);
+        assert!(row(first + 2).trim_end().ends_with('│'));
+        assert!(row(first + 3).contains("4   after"));
+        assert!(row(first + 3).contains("│   3   after"));
+        assert!(!row(first + 4).contains('│'));
+
+        viewer.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 48,
+            row: first + 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        viewer.key(KeyEvent::from(KeyCode::Char('v')));
+        viewer.key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(
+            viewer
+                .doc
+                .selected_line_range(viewer.selection.unwrap(), viewer.cursor),
+            Ok((2, 2))
+        );
+        viewer.key(KeyEvent::from(KeyCode::Char('s')));
+        assert_eq!(viewer.doc.mode(), DiffMode::SideBySide);
+    }
+
+    #[test]
+    fn split_view_pans_both_columns_and_reclamps_on_resize() {
+        let patch = "@@ -1 +1 @@\n-0123456789old\n+0123456789new\n";
+        let mut viewer = Viewer::new(data(patch.into()), DiffMode::SideBySide, None);
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        draw(&mut viewer, &mut terminal);
+        for _ in 0..5 {
+            viewer.key(KeyEvent::from(KeyCode::Right));
+        }
+        let screen = draw(&mut viewer, &mut terminal);
+        assert!(screen.contains("1 - 6789old│   1 + 6789new"));
+        assert!(screen.trim_end().ends_with("s unified  ←→ pan  v select"));
+        terminal.backend_mut().resize(9, 8);
+        draw(&mut viewer, &mut terminal);
+        terminal.backend_mut().resize(90, 8);
+        let screen = draw(&mut viewer, &mut terminal);
+        assert!(screen.contains("0123456789old"));
+        assert!(screen.contains("0123456789new"));
+        assert_eq!(viewer.horizontal, 0);
+    }
+
+    #[test]
+    fn layout_switch_preserves_expanded_context_and_tracks_the_new_line() {
+        let mut viewer = fixture();
+        viewer.doc.provide_context(context()).unwrap();
+        viewer.key(KeyEvent::from(KeyCode::Char('a')));
+        viewer.key(KeyEvent::from(KeyCode::Char(']')));
+        let unified_len = viewer.doc.len();
+        viewer.key(KeyEvent::from(KeyCode::Char('s')));
+        assert_eq!(viewer.doc.len(), unified_len - 1);
+        assert_eq!(
+            viewer.doc.source_line(viewer.cursor),
+            Some((Some(31), Some(31)))
+        );
+        assert!(!viewer.doc.is_fold(0));
+        viewer.key(KeyEvent::from(KeyCode::Char('s')));
+        assert_eq!(
+            viewer.doc.source_line(viewer.cursor),
+            Some((None, Some(31)))
+        );
+        assert_eq!(viewer.doc.len(), unified_len);
     }
 
     #[test]
@@ -734,7 +902,7 @@ mod tests {
         viewer.loading = Some(rx);
         tx.send(Ok(Loaded::Refresh(Box::new(ReadyDiff::new(data(
             "@@ -26,11 +26,11 @@\n line26\n line27\n line28\n line29\n line30\n-old31\n+new31\n line32\n line33\n line34\n line35\n line36\n".into(),
-        )))))).unwrap();
+        ), DiffMode::Unified))))).unwrap();
         viewer.poll();
         assert!(viewer.doc.is_fold(viewer.cursor));
         let (old, new) = selected.unwrap();
@@ -759,7 +927,7 @@ mod tests {
 
     #[test]
     fn large_offsets_resize_and_page_navigation_stay_inside_content() {
-        let mut viewer = Viewer::new(data(inserted_patch(70_000)), None);
+        let mut viewer = Viewer::new(data(inserted_patch(70_000)), DiffMode::Unified, None);
         let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
         draw(&mut viewer, &mut terminal);
         viewer.key(KeyEvent::from(KeyCode::End));
@@ -786,7 +954,7 @@ mod tests {
 
     #[test]
     fn horizontal_scroll_is_bounded_and_reclamped_after_resize() {
-        let mut viewer = Viewer::new(data(inserted_patch(2)), None);
+        let mut viewer = Viewer::new(data(inserted_patch(2)), DiffMode::Unified, None);
         let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
         draw(&mut viewer, &mut terminal);
         for _ in 0..100 {
@@ -853,7 +1021,11 @@ mod tests {
                 deleted: "0".into(),
             },
         };
-        let mut viewer = Viewer::new(repo.working_diff_data(&file).unwrap(), None);
+        let mut viewer = Viewer::new(
+            repo.working_diff_data(&file).unwrap(),
+            DiffMode::Unified,
+            None,
+        );
         viewer.key(KeyEvent::from(KeyCode::Down));
         viewer.key(KeyEvent::from(KeyCode::Char('v')));
         viewer.key(KeyEvent::from(KeyCode::Down));
@@ -935,13 +1107,21 @@ mod tests {
                 deleted: "1".into(),
             },
         };
-        let mut viewer = Viewer::new(repo.working_diff_data(&file).unwrap(), None);
+        let mut viewer = Viewer::new(
+            repo.working_diff_data(&file).unwrap(),
+            DiffMode::Unified,
+            None,
+        );
         viewer.doc.provide_context(context()).unwrap();
         viewer.key(KeyEvent::from(KeyCode::Char('a')));
         let rows = viewer.doc.len();
         let old_source = viewer.source.clone().unwrap();
         std::fs::write(root.path().join("file.txt"), context()).unwrap();
-        let next = Viewer::new(repo.working_diff_data(&file).unwrap(), None);
+        let next = Viewer::new(
+            repo.working_diff_data(&file).unwrap(),
+            DiffMode::Unified,
+            None,
+        );
         assert_ne!(
             viewer.source, next.source,
             "the rewrite must change the stamp"
@@ -956,6 +1136,7 @@ mod tests {
     fn mode_changes_remain_visible_alongside_the_code_diff() {
         let mut viewer = Viewer::new(
             data("old mode 100644\nnew mode 100755\n@@ -1 +1 @@\n-old\n+new\n".into()),
+            DiffMode::Unified,
             None,
         );
         let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
@@ -973,7 +1154,7 @@ mod tests {
         for count in [1_000, 10_000, 100_000] {
             let patch = inserted_patch(count);
             let start = Instant::now();
-            let mut viewer = Viewer::new(data(patch), None);
+            let mut viewer = Viewer::new(data(patch), DiffMode::Unified, None);
             let build = start.elapsed();
             let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
             draw(&mut viewer, &mut terminal);

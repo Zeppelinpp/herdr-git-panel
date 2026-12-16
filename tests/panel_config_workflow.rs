@@ -1,6 +1,22 @@
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
+fn diff_mode_defaults_to_unified_and_accepts_the_documented_names() {
+    use herdr_git_panel::host::{Config, DiffMode};
+
+    for (settings, expected) in [
+        ("{}", DiffMode::Unified),
+        (r#"{"diff_mode":"unified"}"#, DiffMode::Unified),
+        (r#"{"diff_mode":"side-by-side"}"#, DiffMode::SideBySide),
+    ] {
+        let config: Config = serde_json::from_str(settings).unwrap();
+        assert_eq!(config.diff_mode, expected);
+    }
+    let defaults = serde_json::to_value(Config::default()).unwrap();
+    assert_eq!(defaults["diff_mode"], "unified");
+}
+
+#[test]
 fn toggle_applies_split_settings_and_rejects_invalid_config_before_opening() {
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
@@ -46,6 +62,10 @@ esac
             Ok(("down", Some(("w1:p2", "up", 0.15)))),
         ),
         (r#"{"panel_ratio":0.5}"#, Ok(("right", None))),
+        (
+            r#"{"diff_mode":"invalid"}"#,
+            Err("expected `unified` or `side-by-side`"),
+        ),
         (
             r#"{"direction":"left"}"#,
             Err("direction must be right or down"),

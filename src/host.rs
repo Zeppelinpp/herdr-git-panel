@@ -13,6 +13,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+pub use crate::diff::DiffMode;
+
 pub const PLUGIN: &str = "zeppelinpp.git-panel";
 
 pub fn toggle_command() -> String {
@@ -23,6 +25,7 @@ pub fn toggle_command() -> String {
 pub struct Config {
     pub direction: String,
     pub panel_ratio: f64,
+    pub diff_mode: DiffMode,
     pub push_key: String,
     pub history_limit: usize,
     pub auto_refresh: bool,
@@ -34,6 +37,7 @@ impl Default for Config {
         Self {
             direction: "right".into(),
             panel_ratio: 0.3,
+            diff_mode: DiffMode::Unified,
             push_key: "ctrl+p".into(),
             history_limit: 150,
             auto_refresh: true,

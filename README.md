@@ -33,6 +33,7 @@ The panel combines branch selection, working-tree changes, commit controls, inli
 | Discard all changes to the selected changed file | `d`, then `y` to confirm or `n` to cancel |
 | Expand a commit / focus the selected diff | `Enter` |
 | Open the selected diff in a popup | `Shift+Enter` from the inline diff, or `o` from the file list |
+| Switch between unified and side-by-side in the focused diff | `s` |
 | Select diff lines / choose an agent target | `v`, then arrows / `p` |
 | Commit | `Ctrl+S` |
 | Push | `Ctrl+P`, configurable |
@@ -61,6 +62,16 @@ Herdr workspace width and 88% of its height. Both views share the same diff cont
 including `v`, `p`, `Enter` and `a`. The popup reads the current file again; the inline
 view keeps its own cursor, selection and folds. Outside Herdr, it opens a local dialog.
 `Shift+Enter` requires a terminal that reports modified Enter keys.
+
+Diffs open in `unified` mode by default. Set `"diff_mode": "side-by-side"` in
+`config.json` to compare the old file on the left with the new file on the right.
+The two columns scroll together. Within each change, deleted and added lines
+pair in order, leaving the shorter side blank. Fold markers span both columns.
+
+Press `s` in a focused diff to switch layouts while keeping your place and folds.
+Finish a line selection with `v` or `Esc` first. This switch lasts for the current
+view, including refreshes. Opening another file or popup uses the configured
+default. For more room in a narrow panel, use `Shift+Enter` to open the popup.
 
 Diffs show each change with **five unchanged lines before and after**, fixed
 old/new line numbers, and folds for more distant context. Overlapping context
@@ -236,6 +247,7 @@ Create or edit `config.json`, then close and reopen the panel. A complete exampl
 {
   "direction": "right",
   "panel_ratio": 0.3,
+  "diff_mode": "unified",
   "push_key": "ctrl+p",
   "history_limit": 150,
   "auto_refresh": true,
@@ -251,6 +263,7 @@ Create or edit `config.json`, then close and reopen the panel. A complete exampl
 | --- | --- | --- |
 | `direction` | `right` | Split direction relative to the invoking pane: `right` or `down`. Takes effect when the panel is reopened. Herdr does not currently support `left` or `up`. |
 | `panel_ratio` | `0.3` | Fraction of the invoking pane's width (`right`) or height (`down`) assigned to the Git panel when it opens. Accepts `0.1` to `0.9` inclusive; use `0.5` for an even split. Applies to the toggle shortcut and worktree auto-open. |
+| `diff_mode` | `unified` | Initial layout for inline and popup diffs: `unified` or `side-by-side`. |
 | `push_key` | `ctrl+p` | Shortcut that opens push confirmation. |
 | `history_limit` | `150` | Commits loaded initially and per “Load older commits” action. Must be greater than zero. |
 | `auto_refresh` | `true` | Automatically refresh local changes. Set to `false` to refresh manually with `Ctrl+R`. |

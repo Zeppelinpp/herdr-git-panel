@@ -386,7 +386,7 @@ impl Panel {
         title.set_placeholder_text("Commit title");
         let mut description = textarea("");
         description.set_placeholder_text("Description");
-        let preview = Preview::new(repo.clone());
+        let preview = Preview::new(repo.clone(), cfg.diff_mode);
         Self {
             repo,
             theme: Theme::load().unwrap_or_default(),
@@ -538,8 +538,11 @@ impl Panel {
                     });
                 } else {
                     self.message.clear();
-                    self.dialog =
-                        Some(Dialog::Diff(Box::new(Viewer::new(data, self.wake.clone()))));
+                    self.dialog = Some(Dialog::Diff(Box::new(Viewer::new(
+                        data,
+                        self.cfg.diff_mode,
+                        self.wake.clone(),
+                    ))));
                 }
             }
             Ok(Update::Done) => self.message.clear(),
@@ -2490,10 +2493,11 @@ impl Panel {
     }
 }
 pub fn run_diff(data: DiffData) -> Result<()> {
+    let mode = Config::load()?.diff_mode;
     let theme = Theme::load()?;
     let (mut terminal, _guard) = terminal()?;
     let events = crate::runtime::Events::start()?;
-    let mut viewer = Viewer::new(data, Some(events.waker()));
+    let mut viewer = Viewer::new(data, mode, Some(events.waker()));
     let mut selection = TextSelection::default();
     let mut copy_error: Option<String> = None;
     let mut dirty = true;
@@ -3998,7 +4002,11 @@ mod tests {
         assert_eq!(panel.focus, Focus::Diff);
 
         // The local popup uses the same Viewer and layered Escape handling.
-        panel.dialog = Some(Dialog::Diff(Box::new(Viewer::new(data, None))));
+        panel.dialog = Some(Dialog::Diff(Box::new(Viewer::new(
+            data,
+            panel.cfg.diff_mode,
+            None,
+        ))));
         terminal.draw(|f| panel.render(f)).unwrap();
         panel.key(KeyEvent::from(KeyCode::Char('v'))).unwrap();
         panel.key(KeyEvent::from(KeyCode::Down)).unwrap();

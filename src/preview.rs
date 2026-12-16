@@ -4,7 +4,7 @@
 use crate::{
     diff_view::Viewer,
     git::{ChangeKind, FileStat, Repo, WorkingFile},
-    host::DiffData,
+    host::{DiffData, DiffMode},
 };
 use anyhow::{anyhow, Result};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
@@ -55,6 +55,7 @@ struct Running {
 
 pub(crate) struct Preview {
     repo: Repo,
+    mode: DiffMode,
     desired: Option<Request>,
     revision: u64,
     settled: Option<u64>,
@@ -67,9 +68,10 @@ pub(crate) struct Preview {
 }
 
 impl Preview {
-    pub(crate) fn new(repo: Repo) -> Self {
+    pub(crate) fn new(repo: Repo, mode: DiffMode) -> Self {
         Self {
             repo,
+            mode,
             desired: None,
             revision: 0,
             settled: None,
@@ -141,6 +143,7 @@ impl Preview {
         };
         self.deadline = None;
         let repo = self.repo.clone();
+        let mode = self.mode;
         let wake = self.wake.clone();
         let (sender, result) = mpsc::channel();
         self.running = Some(Running {
@@ -150,7 +153,7 @@ impl Preview {
         thread::spawn(move || {
             let prepared = request
                 .read(&repo)
-                .map(|data| Viewer::new(data, wake.clone()));
+                .map(|data| Viewer::new(data, mode, wake.clone()));
             let _ = sender.send(prepared);
             if let Some(wake) = wake {
                 let _ = wake.try_send(());
@@ -336,9 +339,12 @@ mod tests {
 
     #[test]
     fn preview_navigation_can_pass_loading_content_and_respects_review_boundaries() {
-        let mut preview = Preview::new(Repo {
-            path: std::env::temp_dir(),
-        });
+        let mut preview = Preview::new(
+            Repo {
+                path: std::env::temp_dir(),
+            },
+            DiffMode::Unified,
+        );
         assert!(preview.at_navigation_edge(false));
         assert!(preview.at_navigation_edge(true));
 
@@ -356,9 +362,12 @@ mod tests {
 
     #[test]
     fn navigation_entry_waits_for_the_selected_document_and_resets_on_selection_change() {
-        let mut preview = Preview::new(Repo {
-            path: std::env::temp_dir(),
-        });
+        let mut preview = Preview::new(
+            Repo {
+                path: std::env::temp_dir(),
+            },
+            DiffMode::Unified,
+        );
         preview.desired = Some(request("a"));
         preview.revision = 1;
         let (sender, result) = mpsc::channel();
@@ -430,6 +439,7 @@ mod tests {
                 patch: format!("@@ -1 +1 @@\n-old\n+{label}\n"),
                 source: None,
             },
+            DiffMode::Unified,
             None,
         )
     }
@@ -464,9 +474,30 @@ mod tests {
     }
 
     #[test]
+    fn preview_refresh_keeps_the_layout_override_until_the_file_changes() {
+        let (root, repo) = fixture();
+        let mut preview = Preview::new(repo, DiffMode::SideBySide);
+        preview.select(Some(request("a")), None);
+        settle(&mut preview);
+        assert!(screen(&mut preview).contains("│   1 + new_a"));
+
+        preview.key(KeyEvent::from(KeyCode::Char('s')));
+        fs::write(root.path().join("a"), "updated_a\n").unwrap();
+        preview.key(KeyEvent::from(KeyCode::Char('r')));
+        settle(&mut preview);
+        let rendered = screen(&mut preview);
+        assert!(rendered.contains("updated_a"));
+        assert!(rendered.contains("s split"));
+
+        preview.select(Some(request("b")), None);
+        settle(&mut preview);
+        assert!(screen(&mut preview).contains("│   1 + new_b"));
+    }
+
+    #[test]
     fn rapid_selection_discards_stale_result_and_reads_only_the_latest_request() {
         let (_root, repo) = fixture();
-        let mut preview = Preview::new(repo);
+        let mut preview = Preview::new(repo, DiffMode::Unified);
         preview.desired = Some(request("a"));
         preview.revision = 1;
         preview.viewer = Some(fake_viewer("old_a_view"));
@@ -508,7 +539,7 @@ mod tests {
     #[test]
     fn invalidation_supersedes_an_inflight_read_even_for_the_same_file() {
         let (root, repo) = fixture();
-        let mut preview = Preview::new(repo);
+        let mut preview = Preview::new(repo, DiffMode::Unified);
         preview.desired = Some(request("a"));
         preview.revision = 1;
         preview.viewer = Some(fake_viewer("kept_while_refreshing"));
@@ -535,7 +566,7 @@ mod tests {
     #[test]
     fn clearing_selection_prevents_an_inflight_result_from_reappearing() {
         let (_root, repo) = fixture();
-        let mut preview = Preview::new(repo);
+        let mut preview = Preview::new(repo, DiffMode::Unified);
         preview.desired = Some(request("a"));
         preview.revision = 1;
         let (sender, result) = mpsc::channel();
@@ -559,7 +590,7 @@ mod tests {
     #[test]
     fn failed_reads_settle_until_explicit_retry_and_completion_wakes_the_panel() {
         let (root, repo) = fixture();
-        let mut preview = Preview::new(repo);
+        let mut preview = Preview::new(repo, DiffMode::Unified);
         let (wake, events) = mpsc::sync_channel(1);
         preview.select(Some(request("a")), Some(wake.clone()));
         preview.start_latest(preview.deadline.unwrap());
@@ -597,7 +628,7 @@ mod tests {
     #[test]
     fn selection_deadline_coalesces_navigation_and_disappears_when_idle() {
         let (_root, repo) = fixture();
-        let mut preview = Preview::new(repo);
+        let mut preview = Preview::new(repo, DiffMode::Unified);
         assert!(preview.wait(Instant::now()).is_none());
         for file in ["a", "b", "c"] {
             assert!(preview.select(Some(request(file)), None));
@@ -631,7 +662,7 @@ mod tests {
     #[test]
     fn explicit_retry_bypasses_the_selection_delay() {
         let (_root, repo) = fixture();
-        let mut preview = Preview::new(repo);
+        let mut preview = Preview::new(repo, DiffMode::Unified);
         preview.select(Some(request("a")), None);
         assert!(preview.running.is_none());
         assert!(!preview.key(KeyEvent::from(KeyCode::Char('r'))));
@@ -644,7 +675,7 @@ mod tests {
     #[test]
     fn selecting_lines_defers_a_refresh_until_the_selection_is_released() {
         let (root, repo) = fixture();
-        let mut preview = Preview::new(repo);
+        let mut preview = Preview::new(repo, DiffMode::Unified);
         preview.select(Some(request("a")), None);
         settle(&mut preview);
         preview.key(KeyEvent::from(KeyCode::Char('v')));
