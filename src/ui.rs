@@ -1,9 +1,10 @@
+mod branch_picker;
 mod requests;
 
 pub use crate::keys::key_matches;
 
 use crate::{
-    git::{matching_branches, ChangeKind, DiscardPlan, FileStat, Mr, Repo, Snapshot},
+    git::{ChangeKind, DiscardPlan, FileStat, Mr, Repo, Snapshot},
     history::{Action as HistoryAction, History, Identity as GraphSelection, RowHit},
     host::{self, Config, DiffPopup},
     preview::browser::Browser,
@@ -13,6 +14,7 @@ use crate::{
     watch::{Changes, RepoWatch},
 };
 use anyhow::{bail, Result};
+use branch_picker::{BranchMode, BranchPicker};
 use crossterm::{
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -160,7 +162,6 @@ const FOCI: [Focus; 14] = [
 enum Hit {
     Page(Page),
     Focus(Focus),
-    BranchRow(usize),
     GraphRow(RowHit),
     FileRow(Focus, usize),
     ModalField(usize),
@@ -169,17 +170,12 @@ enum Hit {
     Refresh,
     ToggleGraph,
 }
-struct BranchDialog {
-    query: TextArea<'static>,
-    selected: usize,
-    state: ListState,
-}
 struct MrDialog {
     fields: Vec<TextArea<'static>>,
     selected: usize,
 }
 enum Dialog {
-    Branches(Box<BranchDialog>),
+    Branches(Box<BranchPicker>),
     Mr(MrDialog),
     Push(String, String),
     Diff(Box<Browser>),
@@ -1140,11 +1136,12 @@ impl Panel {
         }
         match self.focus {
             Focus::Base => {
-                self.dialog = Some(Dialog::Branches(Box::new(BranchDialog {
-                    query: textarea(""),
-                    selected: 0,
-                    state: ListState::default().with_selected(Some(0)),
-                })))
+                if let Some(snapshot) = &self.snapshot {
+                    self.dialog = Some(Dialog::Branches(Box::new(BranchPicker::new(
+                        BranchMode::Comparison,
+                        snapshot.branches.clone(),
+                    ))));
+                }
             }
             Focus::Stage => self.stage = !self.stage,
             Focus::Commit => {
@@ -1446,28 +1443,10 @@ impl Panel {
             return Ok(true);
         }
         match dialog {
-            Dialog::Branches(branch) => {
-                let branches = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.branches.as_slice())
-                    .unwrap_or_default();
-                let matches = matching_branches(branches, &text(&branch.query));
-                match key.code {
-                    KeyCode::Down => {
-                        branch.selected = (branch.selected + 1).min(matches.len().saturating_sub(1))
-                    }
-                    KeyCode::Up => branch.selected = branch.selected.saturating_sub(1),
-                    KeyCode::Enter => {
-                        if let Some(name) = matches.get(branch.selected) {
-                            self.choose_branch(name.to_string());
-                            return Ok(true);
-                        }
-                    }
-                    _ => {
-                        branch.query.input(key);
-                        branch.selected = 0;
-                    }
+            Dialog::Branches(picker) => {
+                if let Some(name) = picker.key(key) {
+                    self.choose_branch(name);
+                    return Ok(true);
                 }
             }
             Dialog::Push(remote, target) => {
@@ -1569,6 +1548,13 @@ impl Panel {
             viewer.mouse(mouse);
             return Ok(());
         }
+        if let Some(Dialog::Branches(picker)) = &mut self.dialog {
+            if let Some(name) = picker.mouse(mouse) {
+                self.dialog = None;
+                self.choose_branch(name);
+            }
+            return Ok(());
+        }
         if matches!(
             mouse.kind,
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
@@ -1578,17 +1564,7 @@ impl Panel {
             } else {
                 -1
             };
-            if let Some(dialog) = &mut self.dialog {
-                if let Dialog::Branches(branch) = dialog {
-                    let count = self.snapshot.as_ref().map_or(0, |s| {
-                        matching_branches(&s.branches, &text(&branch.query)).len()
-                    });
-                    branch.selected = branch
-                        .selected
-                        .saturating_add_signed(delta)
-                        .min(count.saturating_sub(1));
-                }
-            } else {
+            if self.dialog.is_none() {
                 if let Some((_, hit)) = self
                     .hits
                     .iter()
@@ -1625,16 +1601,6 @@ impl Panel {
         if let Some(mut dialog) = self.dialog.take() {
             let mut close = false;
             match (&mut dialog, hit) {
-                (Dialog::Branches(branch), Hit::BranchRow(index)) => {
-                    if let Some(name) = self.snapshot.as_ref().and_then(|s| {
-                        matching_branches(&s.branches, &text(&branch.query))
-                            .get(index)
-                            .map(|s| s.to_string())
-                    }) {
-                        self.choose_branch(name);
-                        close = true;
-                    }
-                }
                 (Dialog::Mr(form), Hit::ModalField(index)) => form.selected = index,
                 (Dialog::Mr(form), Hit::Submit) => {
                     self.submit_mr(form);
@@ -1751,10 +1717,7 @@ impl Panel {
                 if let Some(dialog) = &mut self.dialog {
                     match dialog {
                         Dialog::Diff(browser) => browser.paste(&value),
-                        Dialog::Branches(b) => {
-                            b.query.insert_str(value.replace(['\r', '\n'], ""));
-                            b.selected = 0;
-                        }
+                        Dialog::Branches(picker) => picker.paste(&value),
                         Dialog::Mr(m) if m.selected < 5 => {
                             m.fields[m.selected].insert_str(value);
                         }
@@ -1804,6 +1767,9 @@ impl Panel {
             self.preview.hide_review();
             if let Some(Dialog::Diff(viewer)) = &mut self.dialog {
                 viewer.hide_review();
+            }
+            if let Some(Dialog::Branches(picker)) = &mut self.dialog {
+                picker.hide();
             }
             frame.render_widget(Paragraph::new("Resize panel to at least 26 × 22."), area);
             self.theme.apply(frame.buffer_mut());
@@ -2251,73 +2217,9 @@ impl Panel {
     fn render_dialog(&mut self, frame: &mut Frame, dialog: &mut Dialog) {
         self.hits.clear();
         match dialog {
-            Dialog::Branches(branch) => {
-                let area = dialog_area(frame.area(), 80, 20);
-                frame.render_widget(Clear, area);
-                let inner = Block::bordered()
-                    .title("Compare with · local / fetched refs")
-                    .inner(area);
-                frame.render_widget(
-                    Block::bordered().title("Compare with · local / fetched refs"),
-                    area,
-                );
-                let layout = Layout::vertical([
-                    Constraint::Length(3),
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                ])
-                .split(inner);
-                paint_input(frame, layout[0], &mut branch.query, "Branch name", true);
-                let all = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.branches.as_slice())
-                    .unwrap_or_default();
-                let matches = matching_branches(all, &text(&branch.query));
-                branch.selected = branch.selected.min(matches.len().saturating_sub(1));
-                branch.state.select(if matches.is_empty() {
-                    None
-                } else {
-                    Some(branch.selected)
-                });
-                let current = self
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.base.as_str())
-                    .unwrap_or("");
-                let items = matches
-                    .iter()
-                    .map(|b| {
-                        ListItem::new(format!("{} {b}", if *b == current { "✓" } else { " " }))
-                    })
-                    .collect::<Vec<_>>();
-                frame.render_stateful_widget(
-                    List::new(items).highlight_style(NAVIGATION),
-                    layout[1],
-                    &mut branch.state,
-                );
-                for y in 0..layout[1].height {
-                    let i = branch.state.offset() + y as usize;
-                    if i < matches.len() {
-                        self.hits.push((
-                            Rect::new(layout[1].x, layout[1].y + y, layout[1].width, 1),
-                            Hit::BranchRow(i),
-                        ));
-                    }
-                }
-                footer(
-                    frame,
-                    layout[2],
-                    &if matches.is_empty() {
-                        "No matches · Esc cancel".into()
-                    } else {
-                        format!(
-                            "{}/{} branches · ↑↓ choose · Enter select",
-                            matches.len(),
-                            all.len()
-                        )
-                    },
-                );
+            Dialog::Branches(picker) => {
+                let current = self.snapshot.as_ref().map_or("", |s| s.base.as_str());
+                picker.render(frame, frame.area(), current);
             }
             Dialog::Mr(form) => {
                 let area = dialog_area(frame.area(), 88, 27);
@@ -4862,31 +4764,31 @@ mod tests {
         panel
             .key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))
             .unwrap();
-        let Some(Dialog::Branches(branch)) = &panel.dialog else {
-            panic!("No branch dialog")
-        };
+        let mut terminal = Terminal::new(TestBackend::new(84, 24)).unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        let rows = dump(&terminal);
+        assert!(rows.iter().any(|line| line.contains("2/3 branches")));
+        let selected = rows
+            .iter()
+            .position(|line| line.contains("origin/release-ready"))
+            .unwrap();
         assert_eq!(
-            matching_branches(
-                &panel.snapshot.as_ref().unwrap().branches,
-                &text(&branch.query)
-            )
-            .len(),
-            2
+            terminal.backend().buffer()[(6, selected as u16)].bg,
+            panel.theme.navigation
         );
-        assert_eq!(branch.selected, 1);
         for _ in 0..7 {
             panel
                 .key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE))
                 .unwrap();
         }
-        for ch in "not-fetched".chars() {
-            panel
-                .key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
-                .unwrap();
-        }
+        panel
+            .handle_event(Event::Paste("not-fetched".into()))
+            .unwrap();
         panel
             .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        assert!(inline_screen(&terminal).contains("No matches · Esc cancel"));
         assert!(panel.dialog.is_some());
         panel
             .key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -4894,6 +4796,125 @@ mod tests {
         assert!(panel.dialog.is_none());
         assert_eq!(panel.snapshot.as_ref().unwrap().base, "main");
     }
+
+    #[test]
+    fn comparison_branch_click_and_enter_use_the_scrolled_list() {
+        for click in [false, true] {
+            let mut panel = fixture();
+            let snapshot = panel.snapshot.as_mut().unwrap();
+            snapshot.branches = (0..32).map(|i| format!("topic/{i:02}")).collect();
+            snapshot.base = "topic/18".into();
+            panel.activate().unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(84, 24)).unwrap();
+            let mouse = |kind, row| MouseEvent {
+                kind,
+                column: 6,
+                row,
+                modifiers: KeyModifiers::NONE,
+            };
+            for _ in 0..20 {
+                panel.mouse(mouse(MouseEventKind::ScrollDown, 10)).unwrap();
+            }
+            panel.mouse(mouse(MouseEventKind::ScrollUp, 10)).unwrap();
+            terminal.draw(|f| panel.render(f)).unwrap();
+            let rows = dump(&terminal);
+            assert!(!rows.iter().any(|line| line.contains("topic/00")));
+            assert!(rows.iter().any(|line| line.contains("✓ topic/18")));
+            // Queue the refresh instead of starting a real repository read.
+            panel.worker = Some(thread::spawn(|| {}));
+            let expected = if click {
+                let row = rows
+                    .iter()
+                    .position(|line| line.contains("topic/16"))
+                    .unwrap();
+                panel
+                    .mouse(mouse(MouseEventKind::Down(MouseButton::Left), row as u16))
+                    .unwrap();
+                "topic/16"
+            } else {
+                panel.key(KeyCode::Enter.into()).unwrap();
+                "topic/19"
+            };
+            assert!(panel.dialog.is_none());
+            assert_eq!(panel.snapshot.as_ref().unwrap().base, expected);
+            assert!(panel.pending_refresh);
+        }
+    }
+
+    #[test]
+    fn hidden_comparison_branch_list_ignores_previous_row_clicks() {
+        let mut panel = fixture();
+        panel.activate().unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(84, 24)).unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        let row = dump(&terminal)
+            .iter()
+            .position(|line| line.contains("release/local"))
+            .unwrap();
+        let mut small = Terminal::new(TestBackend::new(25, 24)).unwrap();
+        small.draw(|f| panel.render(f)).unwrap();
+        panel
+            .mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 6,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            })
+            .unwrap();
+        assert!(matches!(panel.dialog, Some(Dialog::Branches(_))));
+        assert_eq!(panel.snapshot.as_ref().unwrap().base, "main");
+    }
+
+    #[test]
+    fn target_branch_uses_its_remote_and_leaves_comparison_and_push_untouched() {
+        let mut panel = fixture();
+        let snapshot = panel.snapshot.as_mut().unwrap();
+        snapshot.remotes.push("origin/team".into());
+        snapshot.branches.push("origin/team/private".into());
+        let before = snapshot.clone();
+        let (wake, _rx) = mpsc::sync_channel(1);
+        let mut manager = requests::Manager::new(&panel.repo, "origin", "", &panel.cfg, wake);
+        manager.update_branches(snapshot);
+        manager.key(KeyCode::Tab.into()); // Empty source keeps the filter local to this test.
+        panel.requests = Some(manager);
+        panel.page = Page::Requests;
+        let mut terminal = Terminal::new(TestBackend::new(84, 28)).unwrap();
+        panel.key(KeyCode::Char('t').into()).unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        let screen = inline_screen(&terminal);
+        assert!(screen.contains("✓ All branches"));
+        assert!(screen.contains("  release-ready"));
+        assert!(!screen.contains("private"));
+        panel
+            .handle_event(Event::Paste("not-fetched".into()))
+            .unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        assert!(inline_screen(&terminal).contains("Use exact name: not-fetched"));
+        panel.key(KeyCode::Enter.into()).unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        assert!(inline_screen(&terminal).contains("Target: not-fetched"));
+        assert_eq!(panel.snapshot.as_ref(), Some(&before));
+        panel.key(KeyCode::Char('t').into()).unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        let rows = dump(&terminal);
+        assert!(rows.iter().any(|line| line.contains("✓ not-fetched")));
+        let row = rows
+            .iter()
+            .position(|line| line.contains("All branches"))
+            .unwrap();
+        panel
+            .mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 14,
+                row: row as u16,
+                modifiers: KeyModifiers::NONE,
+            })
+            .unwrap();
+        terminal.draw(|f| panel.render(f)).unwrap();
+        assert!(inline_screen(&terminal).contains("Target: All branches"));
+        assert_eq!(panel.snapshot.as_ref(), Some(&before));
+    }
+
     #[test]
     fn selecting_graph_skips_connectors_and_push_shows_destination() {
         let mut panel = fixture();
