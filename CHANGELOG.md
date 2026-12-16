@@ -4,6 +4,8 @@
 
 ### Added
 
+- Open the file browser and diff together with `z` or `Shift+Enter`. Press `Tab` to move between them.
+- Browse a compact directory tree with file-type markers and line counts. Press `/` to filter paths or click a folder to fold it.
 - Highlight source code with the active theme in inline and popup diffs.
 - Compare old and new code side by side in inline and popup diffs. Press `s` to switch layouts, or set `diff_mode` to `side-by-side` in `config.json`. The default is `unified`.
 

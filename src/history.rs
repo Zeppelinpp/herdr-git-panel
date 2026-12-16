@@ -118,6 +118,10 @@ impl History {
         self.details.insert(sha, Details { summary, files });
         self.invalidate(selected);
     }
+    pub(crate) fn files(&self, sha: &str) -> &[FileStat] {
+        self.details.get(sha).map_or(&[], |details| &details.files)
+    }
+
     pub(crate) fn selection(&self) -> Option<Identity> {
         self.restore.clone().or_else(|| {
             self.state

@@ -20,6 +20,7 @@ tempfile = "3"
 toml_edit = "0.22"
 tui-textarea = "0.7"
 two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
+unicode-segmentation = "1"
 unicode-width = "0.2"
 url = "2"
 wait-timeout = "0.2"

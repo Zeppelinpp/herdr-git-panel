@@ -1,9 +1,9 @@
 use crate::{
-    diff_view::Viewer,
     git::{matching_branches, ChangeKind, DiscardPlan, FileStat, Mr, Repo, Snapshot},
     history::{Action as HistoryAction, History, Identity as GraphSelection, RowHit},
-    host::{self, Config, DiffData},
-    preview::{Preview, Request as PreviewRequest, MIN_HEIGHT as MIN_PREVIEW_HEIGHT},
+    host::{self, Config, DiffPopup},
+    preview::browser::Browser,
+    preview::{Preview, Request as PreviewRequest, ReviewFile, MIN_HEIGHT as MIN_PREVIEW_HEIGHT},
     text_selection::{self, MouseAction, TextSelection},
     theme::{Theme, INPUT_CURSOR, NAVIGATION},
     watch::{Changes, RepoWatch},
@@ -151,7 +151,7 @@ enum Dialog {
     Branches(Box<BranchDialog>),
     Mr(MrDialog),
     Push(String, String),
-    Diff(Box<Viewer>),
+    Diff(Box<Browser>),
     Discard(Box<DiscardPlan>),
 }
 enum AutoData {
@@ -166,7 +166,7 @@ enum Update {
     Pushed(String),
     Done,
     Mr(String),
-    Diff(DiffData),
+    Diff(Box<DiffPopup>),
     DiscardReady(Box<DiscardPlan>),
     FileAction(Box<FileActionResult>),
 }
@@ -538,8 +538,8 @@ impl Panel {
                     });
                 } else {
                     self.message.clear();
-                    self.dialog = Some(Dialog::Diff(Box::new(Viewer::new(
-                        data,
+                    self.dialog = Some(Dialog::Diff(Box::new(Browser::new(
+                        *data,
                         self.cfg.diff_mode,
                         self.wake.clone(),
                     ))));
@@ -902,44 +902,74 @@ impl Panel {
             None => (),
         }
     }
-    fn open_file(&mut self, index: usize) {
-        let data = self.snapshot.as_ref().and_then(|snapshot| {
-            snapshot
-                .files
-                .get(index)
-                .map(|file| (snapshot.base.clone(), file.path.clone()))
-        });
-        if let Some((base, path)) = data {
-            self.open_patch(base, String::new(), path);
-        }
-    }
-    fn open_patch(&mut self, base: String, sha: String, path: String) {
-        let request = if sha.is_empty() {
-            PreviewRequest::Branch { base, path }
-        } else {
-            PreviewRequest::Commit { sha, path }
-        };
-        self.open_diff(request);
-    }
-    fn open_working_file(&mut self, index: usize) {
-        let file = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.working.files.get(index))
-            .cloned();
-        let Some(file) = file else {
+    fn open_diff(&mut self, request: PreviewRequest) {
+        let Some(snapshot) = self.snapshot.as_ref() else {
             return;
         };
-        self.open_diff(PreviewRequest::Working {
-            kind: file.kind,
-            path: file.stat.path,
-        });
-    }
-
-    fn open_diff(&mut self, request: PreviewRequest) {
+        let mut files: Vec<_> = match &request {
+            PreviewRequest::Working { .. } => snapshot
+                .working
+                .files
+                .iter()
+                .map(|file| {
+                    ReviewFile::local(
+                        PreviewRequest::Working {
+                            kind: file.kind,
+                            path: file.stat.path.clone(),
+                        },
+                        &file.stat,
+                    )
+                })
+                .collect(),
+            PreviewRequest::Branch { base, .. } => snapshot
+                .files
+                .iter()
+                .map(|file| {
+                    ReviewFile::local(
+                        PreviewRequest::Branch {
+                            base: base.clone(),
+                            path: file.path.clone(),
+                        },
+                        file,
+                    )
+                })
+                .collect(),
+            PreviewRequest::Commit { sha, .. } => self
+                .history
+                .files(sha)
+                .iter()
+                .map(|file| {
+                    ReviewFile::local(
+                        PreviewRequest::Commit {
+                            sha: sha.clone(),
+                            path: file.path.clone(),
+                        },
+                        file,
+                    )
+                })
+                .collect(),
+        };
+        // During a review the inline snapshot may outlive a removed file.
+        let selected = files
+            .iter()
+            .position(|file| file.request == request)
+            .unwrap_or_else(|| {
+                files.push(ReviewFile {
+                    request: request.clone(),
+                    counts: None,
+                });
+                files.len() - 1
+            });
         let repo = self.repo.clone();
+        let focus_files = self.focus != Focus::Diff;
         self.work("Reading diff…", move || {
-            Ok(Update::Diff(request.read(&repo)?))
+            Ok(Update::Diff(Box::new(DiffPopup {
+                initial: Some(request.read(&repo)?),
+                repo: repo.path,
+                files,
+                selected,
+                focus_files,
+            })))
         });
     }
     fn capture_activation(&self) -> Option<Activation> {
@@ -1230,13 +1260,25 @@ impl Panel {
             self.activate()?;
             return Ok(false);
         }
-        if self.focus == Focus::Diff {
-            if key_matches(key, "shift+enter") {
-                if let Some(request) = self.preview.request() {
-                    self.open_diff(request);
-                }
-                return Ok(false);
+        let file_list = matches!(
+            self.focus,
+            Focus::WorkingFiles | Focus::BranchFiles | Focus::Graph
+        );
+        if !matches!(self.focus, Focus::Title | Focus::Description)
+            && (key_matches(key, "z")
+                || key_matches(key, "shift+enter")
+                || (file_list && key_matches(key, "o")))
+        {
+            if file_list {
+                self.preview_origin = self.focus;
+                self.sync_preview();
             }
+            if let Some(request) = self.preview.request() {
+                self.open_diff(request);
+            }
+            return Ok(false);
+        }
+        if self.focus == Focus::Diff {
             let forward = match key.code {
                 KeyCode::Char('j') | KeyCode::Down => Some(true),
                 KeyCode::Char('k') | KeyCode::Up => Some(false),
@@ -1266,26 +1308,6 @@ impl Panel {
                     _ => (),
                 }
             }
-        }
-        if key.code == KeyCode::Char('o')
-            && matches!(
-                self.focus,
-                Focus::WorkingFiles | Focus::BranchFiles | Focus::Graph
-            )
-        {
-            match self.focus {
-                Focus::WorkingFiles => {
-                    self.open_working_file(self.working_files.selected().unwrap_or(0))
-                }
-                Focus::BranchFiles => self.open_file(self.branch_files.selected().unwrap_or(0)),
-                Focus::Graph => {
-                    if let Some(GraphSelection::File(sha, path)) = self.history.selection() {
-                        self.open_patch(String::new(), sha, path);
-                    }
-                }
-                _ => (),
-            }
-            return Ok(false);
         }
         match self.focus {
             Focus::Title if key.code != KeyCode::Enter => {
@@ -1608,6 +1630,7 @@ impl Panel {
                 self.text_selection.cancel();
                 if let Some(dialog) = &mut self.dialog {
                     match dialog {
+                        Dialog::Diff(browser) => browser.paste(&value),
                         Dialog::Branches(b) => {
                             b.query.insert_str(value.replace(['\r', '\n'], ""));
                             b.selected = 0;
@@ -2174,7 +2197,7 @@ impl Panel {
                 }
             }
             Dialog::Diff(viewer) => {
-                let area = dialog_area(frame.area(), frame.area().width, frame.area().height);
+                let area = frame.area();
                 frame.render_widget(Clear, area);
                 viewer.render(frame, area);
             }
@@ -2422,10 +2445,18 @@ pub fn run(repo: Repo, cfg: Config) -> Result<()> {
         let timeout = if panel.text_selection.active() {
             None
         } else {
-            match (watch_timeout, panel.preview.wait(Instant::now())) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            }
+            let popup_wait = match &panel.dialog {
+                Some(Dialog::Diff(browser)) => browser.wait(),
+                _ => None,
+            };
+            [
+                watch_timeout,
+                panel.preview.wait(Instant::now()),
+                popup_wait,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
         };
         let Some(event) = events.next(timeout)? else {
             continue;
@@ -2492,12 +2523,12 @@ impl Panel {
         }
     }
 }
-pub fn run_diff(data: DiffData) -> Result<()> {
+pub fn run_diff(data: DiffPopup) -> Result<()> {
     let mode = Config::load()?.diff_mode;
     let theme = Theme::load()?;
     let (mut terminal, _guard) = terminal()?;
     let events = crate::runtime::Events::start()?;
-    let mut viewer = Viewer::new(data, mode, Some(events.waker()));
+    let mut viewer = Browser::new(data, mode, Some(events.waker()));
     let mut selection = TextSelection::default();
     let mut copy_error: Option<String> = None;
     let mut dirty = true;
@@ -2532,7 +2563,12 @@ pub fn run_diff(data: DiffData) -> Result<()> {
             })?;
             dirty = false;
         }
-        let Some(event) = events.next(None)? else {
+        let timeout = if selection.active() {
+            None
+        } else {
+            viewer.wait()
+        };
+        let Some(event) = events.next(timeout)? else {
             continue;
         };
         match event {
@@ -2572,6 +2608,11 @@ pub fn run_diff(data: DiffData) -> Result<()> {
                     }
                     MouseAction::Forward(mouse) => viewer.mouse(mouse),
                 }
+                dirty = true;
+            }
+            Event::Paste(value) => {
+                selection.cancel();
+                viewer.paste(&value);
                 dirty = true;
             }
             Event::Resize(_, _) | Event::FocusGained | Event::FocusLost => {
@@ -3965,7 +4006,7 @@ mod tests {
         );
     }
 
-    fn popup_result(panel: &mut Panel) -> DiffData {
+    fn popup_result(panel: &mut Panel) -> DiffPopup {
         panel
             .worker
             .take()
@@ -3973,9 +4014,57 @@ mod tests {
             .join()
             .unwrap();
         match panel.receiver.recv().unwrap().unwrap() {
-            Update::Diff(data) => data,
+            Update::Diff(data) => *data,
             _ => panic!("expected a popup diff"),
         }
+    }
+
+    #[test]
+    fn z_browses_the_file_scope_and_tab_routes_keys_to_the_diff() {
+        let (_root, mut panel) = inline_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(100, 45)).unwrap();
+        wait_inline(&mut panel, &mut terminal, "FIRST_INLINE_CONTENT");
+        panel.focus = Focus::WorkingFiles;
+        panel.key(KeyEvent::from(KeyCode::Char('z'))).unwrap();
+        let data = popup_result(&mut panel);
+        // Herdr uses a separate process; exercise its actual wire format.
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let mut browser = Browser::new(
+            serde_json::from_slice(&bytes).unwrap(),
+            panel.cfg.diff_mode,
+            None,
+        );
+        let draw = |browser: &mut Browser, terminal: &mut Terminal<TestBackend>| {
+            terminal
+                .draw(|frame| browser.render(frame, frame.area()))
+                .unwrap();
+            inline_screen(terminal)
+        };
+        let screen = draw(&mut browser, &mut terminal);
+        assert!(screen.contains("Files 1/2"));
+        assert!(screen.contains("[?] a.txt") && screen.contains("[?] b.txt"));
+        assert!(screen.contains("FIRST_INLINE_CONTENT"));
+        browser.key(KeyEvent::from(KeyCode::Char('j')));
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            browser.poll();
+            let screen = draw(&mut browser, &mut terminal);
+            if screen.contains("SECOND_INLINE_CONTENT") {
+                assert!(screen.contains("Files 2/2"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "second file missing");
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        browser.key(KeyEvent::from(KeyCode::Tab));
+        browser.key(KeyEvent::from(KeyCode::Char('k')));
+        assert!(draw(&mut browser, &mut terminal).contains("Files 2/2"));
+        terminal.backend_mut().resize(42, 20);
+        assert!(draw(&mut browser, &mut terminal).contains("SECOND_INLINE_CONTENT"));
+        browser.key(KeyEvent::from(KeyCode::BackTab));
+        browser.key(KeyEvent::from(KeyCode::Char('k')));
+        assert!(draw(&mut browser, &mut terminal).contains("Files 1/2"));
+        assert!(browser.key(KeyEvent::from(KeyCode::Esc)));
     }
 
     #[test]
@@ -3995,14 +4084,17 @@ mod tests {
             .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
             .unwrap();
         let data = popup_result(&mut panel);
-        assert!(data.patch.contains("FIRST_INLINE_CONTENT"));
-        assert!(!data.patch.contains("SECOND_INLINE_CONTENT"));
-        assert!(data.source.is_some());
+        let initial = data.initial.as_ref().unwrap();
+        assert!(initial.patch.contains("FIRST_INLINE_CONTENT"));
+        assert!(!initial.patch.contains("SECOND_INLINE_CONTENT"));
+        assert!(initial.source.is_some());
+        assert_eq!(data.files.len(), 2);
+        assert_eq!(data.selected, 0);
         assert!(panel.preview.review_active());
         assert_eq!(panel.focus, Focus::Diff);
 
         // The local popup uses the same Viewer and layered Escape handling.
-        panel.dialog = Some(Dialog::Diff(Box::new(Viewer::new(
+        panel.dialog = Some(Dialog::Diff(Box::new(Browser::new(
             data,
             panel.cfg.diff_mode,
             None,
@@ -4044,7 +4136,7 @@ mod tests {
             panel
                 .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT))
                 .unwrap();
-            let data = popup_result(&mut panel);
+            let data = popup_result(&mut panel).initial.unwrap();
             let expected = request.read(&panel.repo).unwrap();
             assert!(data.patch.contains("COMMITTED_POPUP"));
             assert_eq!(data.patch, expected.patch);

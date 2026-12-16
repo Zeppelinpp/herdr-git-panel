@@ -551,7 +551,21 @@ pub struct DiffData {
     #[serde(default)]
     pub source: Option<DiffSource>,
 }
-pub fn open_diff(data: &DiffData) -> Result<()> {
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DiffPopup {
+    #[serde(flatten)]
+    pub(crate) initial: Option<DiffData>,
+    #[serde(default)]
+    pub(crate) repo: PathBuf,
+    #[serde(default)]
+    pub(crate) files: Vec<crate::preview::ReviewFile>,
+    #[serde(default)]
+    pub(crate) selected: usize,
+    #[serde(default)]
+    pub(crate) focus_files: bool,
+}
+
+pub fn open_diff(data: &DiffPopup) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(state_dir()?)?;
     serde_json::to_writer(&mut file, data)?;
     file.flush()?;
@@ -565,11 +579,15 @@ pub fn open_diff(data: &DiffData) -> Result<()> {
     }
     result.map(|_| ())
 }
-pub fn take_diff() -> Result<DiffData> {
+pub fn take_diff() -> Result<DiffPopup> {
     let path = PathBuf::from(env::var("GIT_PANEL_DIFF")?);
     let data = fs::read_to_string(&path)?;
     fs::remove_file(path)?;
-    Ok(serde_json::from_str(&data)?)
+    let popup: DiffPopup = serde_json::from_str(&data)?;
+    if popup.initial.is_none() && popup.files.is_empty() {
+        bail!("Missing diff data");
+    }
+    Ok(popup)
 }
 pub fn root() -> Result<PathBuf> {
     if let Some(root) = env::var_os("HERDR_PLUGIN_ROOT") {

@@ -311,6 +311,7 @@ dependencies = [
  "toml_edit",
  "tui-textarea",
  "two-face",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
  "url",
  "wait-timeout",

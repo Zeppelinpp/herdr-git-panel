@@ -500,15 +500,13 @@ impl Viewer {
         self.clamp();
     }
 
-    pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect) {
-        self.render_mode(frame, area, true, false);
-    }
-
-    pub(crate) fn render_embedded(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
-        self.render_mode(frame, area, focused, true);
-    }
-
-    fn render_mode(&mut self, frame: &mut Frame, area: Rect, focused: bool, embedded: bool) {
+    pub(crate) fn render_mode(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        focused: bool,
+        embedded: bool,
+    ) {
         let rows = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(if self.doc.metadata().is_empty() { 0 } else { 1 }),
@@ -734,7 +732,9 @@ mod tests {
     }
 
     fn draw(viewer: &mut Viewer, terminal: &mut Terminal<TestBackend>) -> String {
-        terminal.draw(|f| viewer.render(f, f.area())).unwrap();
+        terminal
+            .draw(|f| viewer.render_mode(f, f.area(), true, false))
+            .unwrap();
         terminal
             .backend()
             .buffer()
@@ -1212,7 +1212,9 @@ mod tests {
             let start = Instant::now();
             for _ in 0..300 {
                 viewer.key(KeyEvent::from(KeyCode::Down));
-                terminal.draw(|f| viewer.render(f, f.area())).unwrap();
+                terminal
+                    .draw(|f| viewer.render_mode(f, f.area(), true, false))
+                    .unwrap();
             }
             eprintln!(
                 "{count} changed lines: build={build:?}, 300 frames={:?}",

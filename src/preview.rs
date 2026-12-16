@@ -20,11 +20,38 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod browser;
+mod tree;
+
+/// Counts belong to the popup snapshot, not to the inline preview's identity.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReviewFile {
+    #[serde(flatten)]
+    pub request: Request,
+    #[serde(default)]
+    pub counts: Option<(usize, usize)>,
+}
+
+impl ReviewFile {
+    pub(crate) fn local(request: Request, stat: &FileStat) -> Self {
+        let counts = stat.added.parse().ok().zip(stat.deleted.parse().ok());
+        Self { request, counts }
+    }
+
+    fn path(&self) -> &str {
+        match &self.request {
+            Request::Working { path, .. }
+            | Request::Branch { path, .. }
+            | Request::Commit { path, .. } => path,
+        }
+    }
+}
+
 const SELECTION_SETTLE: Duration = Duration::from_millis(75);
 // Border, title, metadata, two possible notices, footer and at least one code row.
 pub(crate) const MIN_HEIGHT: u16 = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Request {
     Working { kind: ChangeKind, path: String },
     Branch { base: String, path: String },
@@ -265,9 +292,9 @@ impl Preview {
 
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, focused: bool) {
         let title = if focused {
-            "Diff · Shift+Enter popup · Esc files"
+            "Diff · z / Shift+Enter popup · Esc files"
         } else {
-            "Diff · Enter focus"
+            "Diff · Enter focus · z review"
         };
         let block = Block::bordered()
             .title(title)
@@ -290,6 +317,10 @@ impl Preview {
             );
             return;
         }
+        self.render_content(frame, inner, focused, true);
+    }
+
+    fn render_content(&mut self, frame: &mut Frame, inner: Rect, focused: bool, embedded: bool) {
         let notice = self.viewer.as_ref().and_then(|_| {
             self.error.as_deref().or_else(|| {
                 (self.running.is_some() || self.deadline.is_some()).then_some("Refreshing diff…")
@@ -301,7 +332,7 @@ impl Preview {
         ])
         .split(inner);
         if let Some(viewer) = &mut self.viewer {
-            viewer.render_embedded(frame, rows[0], focused);
+            viewer.render_mode(frame, rows[0], focused, embedded);
         } else {
             let message = if let Some(error) = &self.error {
                 format!("Could not read diff: {error}\nPress r to retry")

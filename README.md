@@ -6,6 +6,7 @@ A Git sidebar for [Herdr](https://herdr.dev), with searchable branches, commit h
 
 - **Branch comparison:** defaults to the current local branch. Search local and already fetched remote branches by name to choose another comparison. The panel never fetches automatically.
 - **Working-tree changes:** browse unstaged, staged and untracked files. The selected file's diff appears directly below the file lists.
+- **Review changes:** open a file browser beside a syntax-highlighted diff, switch between unified and side-by-side, and navigate files without closing the popup.
 - **Send selected changes to an agent:** select diff lines and press `p` to choose an available Herdr agent pane in the current workspace.
 - **Committed changes:** see file statistics between the selected comparison branch and the current branch.
 - **Commit history:** browse a colored branch/merge graph. Expand multiple commits independently to inspect their file statistics and diffs. History starts collapsed to leave more room for working-tree changes.
@@ -32,7 +33,8 @@ The panel combines branch selection, working-tree changes, commit controls, inli
 | Stage / unstage the selected changed file | `Space` |
 | Discard all changes to the selected changed file | `d`, then `y` to confirm or `n` to cancel |
 | Expand a commit / focus the selected diff | `Enter` |
-| Open the selected diff in a popup | `Shift+Enter` from the inline diff, or `o` from the file list |
+| Open the review popup | `z` / `Shift+Enter` outside text inputs, or `o` from a file list |
+| Switch between files and diff inside the popup | `Tab` / `Shift+Tab` |
 | Switch between unified and side-by-side in the focused diff | `s` |
 | Select diff lines / choose an agent target | `v`, then arrows / `p` |
 | Commit | `Ctrl+S` |
@@ -57,11 +59,29 @@ Selecting a file previews its diff inline. With commit history collapsed, the
 preview fills the space below the compact file lists; expanded history shares
 that space with the preview. Press `Enter` on a file or click the preview to read
 it, and `Esc` to return to the file list. File clicks select without opening a popup.
-Press `Shift+Enter` in the inline diff for a larger popup covering 90% of the
-Herdr workspace width and 88% of its height. Both views share the same diff controls,
-including `v`, `p`, `Enter` and `a`. The popup reads the current file again; the inline
-view keeps its own cursor, selection and folds. Outside Herdr, it opens a local dialog.
-`Shift+Enter` requires a terminal that reports modified Enter keys.
+
+### Review popup
+
+Press `z` or `Shift+Enter` to open a popup covering 90% of the Herdr workspace
+width and 88% of its height. Outside Herdr this opens a local dialog. Use `z` if
+the terminal cannot report modified Enter keys.
+
+The left pane groups changed files by directory for the working tree, branch
+comparison or expanded commit. Single-child folders share a row. File rows
+show type markers or working-tree status, plus additions and deletions when
+available and space permits. Staged and unstaged entries stay separate.
+
+- Use `j` / `k`, arrows, or the mouse to choose a file. Click a directory to
+  fold or expand it, or press `←` to collapse the parent and `→` to reopen it.
+- Press `/` or click **Search files** to filter full paths. Space-separated
+  terms match in any order. Use `↑` / `↓` to choose a match and `Enter` to read
+  it. `Esc` in the tree clears the filter and restores the previous folds.
+
+The right pane loads the diff on demand. Opening from the inline diff focuses
+the right pane; other entry
+points start on the left. `Tab` / `Shift+Tab` switch focus, and `Enter` on a file
+focuses its diff. Below 54 columns, Tab switches between full-width panes.
+The inline view keeps its own cursor, selection and folds. Press `Esc` to return.
 
 Diffs open in `unified` mode by default. Set `"diff_mode": "side-by-side"` in
 `config.json` to compare the old file on the left with the new file on the right.
