@@ -1,5 +1,5 @@
 //! Read-only review of the patches supplied by the selected forge.
-use super::{Forge, Provider};
+use super::{Forge, HttpError, Provider};
 use crate::git::Repo;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;
@@ -51,8 +51,27 @@ pub fn files(
     while files.len() < count {
         page += 1;
         let url = format!("{request}/{endpoint}?per_page={PER_PAGE}&page={page}");
-        let data = forge.query(repo, &url)?;
-        let expected = PER_PAGE.min(count - files.len());
+        let (data, expected) = match forge.query(repo, &url) {
+            Ok(data) => (data, PER_PAGE.min(count - files.len())),
+            // Older GitLab releases (including 13.12) only support /changes.
+            // Never mix legacy and paged results or retry an authorization failure.
+            Err(error)
+                if matches!(forge.provider, Provider::GitLab)
+                    && page == 1
+                    && error
+                        .downcast_ref::<HttpError>()
+                        .is_some_and(|e| e.status == 404) =>
+            {
+                let mut legacy = forge.query(repo, &format!("{request}/changes"))?;
+                ensure!(
+                    legacy["iid"] == number,
+                    "Forge returned a different request"
+                );
+                ensure!(legacy["overflow"] != true, "GitLab truncated this MR diff");
+                (legacy["changes"].take(), count)
+            }
+            Err(error) => return Err(error),
+        };
         let rows = data
             .as_array()
             .context("Expected a list of changed files")?;

@@ -11,6 +11,10 @@
 - Press `Shift+D` on a request to review the GitLab or GitHub patches without checking out the branch.
 - Compare old and new code side by side in inline and popup diffs. Press `s` to switch layouts, or set `diff_mode` to `side-by-side` in `config.json`. The default is `unified`.
 
+### Fixed
+
+- Review MRs on older GitLab servers that return HTTP 404 for `/diffs` by using `/changes` and checking the file count and overflow flag. Forge errors now report HTTP status when available.
+
 ## [0.7.8] - 2026-12-01
 
 ### Changed

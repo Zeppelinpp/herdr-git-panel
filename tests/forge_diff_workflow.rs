@@ -19,7 +19,14 @@ fn read_only_forge_diffs() {
 printf '%s %s\n' "${0##*/}" "$*" >> invocations
 [ "$#" = 6 ] && [ "$1 $2 $4 $5" = 'api --hostname --method GET' ] || exit 1
 case "$6" in
-  *'&page=1') cat page1 ;;
+  *'&page=1')
+    if test -f http-status; then
+      echo "glab: HTTP $(cat http-status)" >&2
+      echo 'private-token' >&2
+      exit 1
+    fi
+    cat page1 ;;
+  */7/changes) cat legacy ;;
   *'&page=2')
     if test -f fail; then echo private-token >&2; exit 1; fi
     if test -f updated; then mv updated detail; fi
@@ -76,6 +83,43 @@ esac
 
     let github = || files(&repo, "origin", &hosts, 7);
     let gitlab = || files(&repo, "work", &hosts, 7);
+    // GitLab 13.12 exposes /changes but returns HTTP 404 from /diffs.
+    respond("detail", json!({"iid":7,"changes_count":"1"}));
+    let mut legacy = json!({
+        "iid":7, "overflow":false, "changes_count":"1",
+        "changes":[{"new_path":"lib.rs","diff":"@@ -1 +1 @@\n-old\n+new\n"}]
+    });
+    respond("legacy", legacy.clone());
+    fs::write("http-status", "404").unwrap();
+    let files = gitlab().unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].patch.contains("-old\n+new"));
+    assert!(fs::read_to_string("invocations")
+        .unwrap()
+        .ends_with("/7/changes\n"));
+
+    for (key, value) in [
+        ("overflow", json!(true)),
+        ("iid", json!(8)),
+        ("changes", json!([])),
+    ] {
+        let original = legacy[key].take();
+        legacy[key] = value;
+        respond("legacy", legacy.clone());
+        assert!(gitlab().is_err(), "invalid legacy field: {key}");
+        legacy[key] = original;
+    }
+    fs::remove_file("invocations").unwrap();
+    fs::write("http-status", "403").unwrap();
+    let denied = gitlab().unwrap_err().to_string();
+    assert!(denied.contains("HTTP 403"));
+    assert!(!denied.contains("private-token"));
+    assert!(!fs::read_to_string("invocations")
+        .unwrap()
+        .contains("/changes"));
+    fs::remove_file("http-status").unwrap();
+    fs::remove_file("invocations").unwrap();
+
     respond("detail", json!({"iid":7,"changes_count":"7"}));
     respond(
         "page1",
