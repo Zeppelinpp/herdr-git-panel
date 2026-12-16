@@ -107,7 +107,12 @@ the available height, and windows too short to focus a readable preview.
 Inline emphasis compares at most 128 equal-count deletion/insertion pairs in a
 change block, with a 4,096-byte line limit. It marks the differing range between
 equal prefixes and suffixes. Larger or differently shaped replacements keep
-ordinary diff colors. Syntax grammar loading is deferred to future work.
+ordinary diff colors. Syntax uses the bundled two-face grammars and syntect's
+Rust regex engine. Patch preparation stores byte ranges per source line on the
+old and new side independently. Each side processes at most 512 lines or 32 KiB,
+skipping lines over 1,024 bytes and resetting multiline state across gaps.
+A full context read can additionally highlight the first 512 new-side file
+lines within the same byte limit. Scrolling and layout changes reuse those ranges.
 
 Release-mode measurements on 2026-10-27 used a 120×40 Ratatui `TestBackend`,
 synthetic inserted lines, and 300 downward moves plus draws. These measure model

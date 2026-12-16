@@ -36,10 +36,16 @@ struct ReadyDiff {
 
 impl ReadyDiff {
     fn new(data: DiffData, mode: DiffMode) -> Self {
+        let path = data.source.as_ref().map(DiffSource::review_path);
+        let path = path.as_deref().unwrap_or_else(|| {
+            data.title
+                .split_once(" · ")
+                .map_or(data.title.as_str(), |(_, path)| path)
+        });
         Self {
             patch_identity: patch_identity(&data.patch),
+            doc: Document::with_mode(&data.patch, mode, path),
             title: data.title,
-            doc: Document::with_mode(&data.patch, mode),
             source: data.source,
         }
     }
@@ -164,7 +170,7 @@ impl Viewer {
     pub(crate) fn reconcile(&mut self, mut next: Self) {
         let same_content = match (&self.source, &next.source) {
             (Some(a), Some(b)) => a.same_content(b),
-            (None, None) => true,
+            (None, None) => self.title == next.title,
             _ => false,
         };
         if same_content && self.patch_identity == next.patch_identity {
@@ -216,9 +222,9 @@ impl Viewer {
                     .reload()
                     .map(|data| Loaded::Refresh(Box::new(ReadyDiff::new(data, mode))))
             } else {
-                source
-                    .load_context()
-                    .map(|text| Loaded::Context(Document::prepare_context(text)))
+                source.load_context().map(|text| {
+                    Loaded::Context(Document::prepare_context(text, &source.review_path()))
+                })
             };
             let _ = tx.send(result);
             if let Some(wake) = wake {
@@ -739,6 +745,47 @@ mod tests {
     }
 
     #[test]
+    fn syntax_uses_title_fallback_and_keeps_theme_washes_emphasis_and_selection() {
+        use crate::theme::{Appearance, Theme};
+        let patch = "@@ -1,2 +1,2 @@\n fn demo() {\n-    let id = 42;\n+    let id = 43;\n";
+        let mut viewer = Viewer::new(data(patch.into()), DiffMode::Unified, None);
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        draw(&mut viewer, &mut terminal);
+        let first = viewer.body.y;
+        for name in ["catppuccin", "one-light"] {
+            let theme =
+                Theme::from_config(&format!("[theme]\nname='{name}'"), Appearance::Dark).unwrap();
+            let mut buffer = terminal.backend().buffer().clone();
+            theme.apply(&mut buffer);
+            assert_eq!(buffer[(13, first)].fg, theme.branch);
+            assert_eq!(buffer[(16, first)].fg, theme.blue);
+            for y in [first + 1, first + 2] {
+                let edited = &buffer[(27, y)];
+                assert_eq!(edited.fg, theme.peach);
+                assert!(edited
+                    .modifier
+                    .contains(Modifier::BOLD | Modifier::UNDERLINED));
+                assert_eq!(edited.bg, buffer[(59, y)].bg);
+                assert_ne!(edited.bg, theme.background);
+                assert_eq!(buffer[(17, y)].fg, theme.branch);
+            }
+            assert_ne!(buffer[(27, first + 1)].bg, buffer[(27, first + 2)].bg);
+        }
+        viewer.cursor = 1;
+        viewer.key(KeyEvent::from(KeyCode::Char('v')));
+        viewer.key(KeyEvent::from(KeyCode::Down));
+        draw(&mut viewer, &mut terminal);
+        let mut buffer = terminal.backend().buffer().clone();
+        let theme = Theme::default();
+        theme.apply(&mut buffer);
+        for y in [first + 1, first + 2] {
+            assert_eq!(buffer[(27, y)].bg, theme.navigation);
+            assert_eq!(buffer[(27, y)].fg, theme.peach);
+            assert!(buffer[(27, y)].modifier.contains(Modifier::UNDERLINED));
+        }
+    }
+
+    #[test]
     fn split_view_draws_independent_columns_and_full_width_folds() {
         let patch = "@@ -1,4 +1,3 @@\n before\n-old\n-removed\n+new\n after\n";
         let mut viewer = Viewer::new(data(patch.into()), DiffMode::SideBySide, None);
@@ -866,8 +913,11 @@ mod tests {
         });
         viewer.key(KeyEvent::from(KeyCode::Char(']')));
         let selected = viewer.doc.source_line(viewer.cursor);
-        tx.send(Ok(Loaded::Context(Document::prepare_context(context()))))
-            .unwrap();
+        tx.send(Ok(Loaded::Context(Document::prepare_context(
+            context(),
+            "",
+        ))))
+        .unwrap();
         assert!(viewer.poll());
         assert_eq!(viewer.doc.source_line(viewer.cursor), selected);
         assert!(viewer.doc.is_fold(0));
@@ -911,6 +961,7 @@ mod tests {
         viewer.loading = Some(rx);
         tx.send(Ok(Loaded::Context(Document::prepare_context(
             "changed\n".into(),
+            "",
         ))))
         .unwrap();
         viewer.poll();

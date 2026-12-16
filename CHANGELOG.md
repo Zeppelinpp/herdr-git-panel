@@ -4,6 +4,7 @@
 
 ### Added
 
+- Highlight source code with the active theme in inline and popup diffs.
 - Compare old and new code side by side in inline and popup diffs. Press `s` to switch layouts, or set `diff_mode` to `side-by-side` in `config.json`. The default is `unified`.
 
 ## [0.7.8] - 2026-12-01

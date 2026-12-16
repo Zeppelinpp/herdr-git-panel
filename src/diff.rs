@@ -1,6 +1,7 @@
 //! A patch-backed diff document. Hidden context is stored as ranges; only the
 //! visible viewport is turned into terminal spans. Full new-side content is
 //! optional and is supplied by the caller after an asynchronous read.
+use crate::syntax::{Highlighter, Highlights, Run};
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -182,6 +183,7 @@ impl Source {
 #[derive(Debug)]
 pub struct PreparedContext {
     source: Source,
+    highlights: Highlights,
 }
 
 #[derive(Debug)]
@@ -191,6 +193,8 @@ pub struct Document {
     // Only lines already present in the patch are stored here. Gaps in the
     // original file never allocate one object per hidden line.
     known: Vec<Code>,
+    old_highlights: Highlights,
+    new_highlights: Highlights,
     source: Option<Source>,
     projection: Vec<Projection>,
     len: usize,
@@ -203,14 +207,18 @@ pub struct Document {
 impl Document {
     #[cfg(test)]
     fn new(patch: &str) -> Self {
-        Self::with_mode(patch, DiffMode::Unified)
+        Self::with_mode(patch, DiffMode::Unified, "")
     }
 
-    pub fn with_mode(patch: &str, mode: DiffMode) -> Self {
+    pub fn with_mode(patch: &str, mode: DiffMode, path: &str) -> Self {
+        let mut old_syntax = Highlighter::new(path);
+        let mut new_syntax = Highlighter::new(path);
         let mut document = Self {
             mode,
             blocks: Vec::new(),
             known: Vec::new(),
+            old_highlights: Highlights::new(),
+            new_highlights: Highlights::new(),
             source: None,
             projection: Vec::new(),
             len: 0,
@@ -283,10 +291,12 @@ impl Document {
                     }
                 }
                 if consumes_old {
+                    old_syntax.push(old, &line[1..]);
                     old += 1;
                     old_left -= 1;
                 }
                 if consumes_new {
+                    new_syntax.push(new, &line[1..]);
                     new += 1;
                     new_left -= 1;
                 }
@@ -316,6 +326,8 @@ impl Document {
                 messages.push(safe_text(line));
             }
         }
+        document.old_highlights = old_syntax.lines;
+        document.new_highlights = new_syntax.lines;
         if has_hunk && !whole_file {
             match document.blocks.last_mut() {
                 Some(Block::Gap(gap)) => gap.len = None,
@@ -413,15 +425,15 @@ impl Document {
         }));
     }
 
-    pub fn prepare_context(text: String) -> PreparedContext {
-        PreparedContext {
-            source: Source::new(text),
-        }
+    pub fn prepare_context(text: String, path: &str) -> PreparedContext {
+        let source = Source::new(text);
+        let highlights = Highlighter::context(path, (1..).map_while(|no| source.line(no)));
+        PreparedContext { source, highlights }
     }
 
     #[cfg(test)]
     pub fn provide_context(&mut self, text: String) -> Result<(), String> {
-        self.provide_prepared(Self::prepare_context(text))
+        self.provide_prepared(Self::prepare_context(text, ""))
     }
 
     pub fn provide_prepared(&mut self, context: PreparedContext) -> Result<(), String> {
@@ -462,6 +474,7 @@ impl Document {
             .gutter_digits
             .max(source.starts.len().to_string().len());
         self.max_columns = self.max_columns.max(source.max_columns);
+        self.new_highlights.extend(context.highlights);
         self.source = Some(source);
         self.rebuild();
         Ok(())
@@ -664,6 +677,10 @@ impl Document {
                         code.new,
                         code.kind,
                         &code.text,
+                        code.new
+                            .and_then(|no| self.new_highlights.get(&no))
+                            .or_else(|| code.old.and_then(|no| self.old_highlights.get(&no)))
+                            .map_or(&[], Vec::as_slice),
                         code.emphasis.as_ref(),
                         code.no_final_newline,
                         horizontal,
@@ -687,12 +704,19 @@ impl Document {
                 let new = gap.new + offset;
                 let text = self.context_line(new).unwrap_or("");
                 let no_final_newline = self.context_no_final_newline(new);
-                let render = |old, new| {
+                let highlights = self.new_highlights.get(&new);
+                let render = |old_no, new_no: Option<usize>| {
+                    let runs = if new_no.is_some() {
+                        highlights
+                    } else {
+                        self.old_highlights.get(&old).or(highlights)
+                    };
                     self.code_line(
-                        old,
-                        new,
+                        old_no,
+                        new_no,
                         Kind::Context,
                         text,
+                        runs.map_or(&[], Vec::as_slice),
                         None,
                         no_final_newline,
                         horizontal,
@@ -730,6 +754,7 @@ impl Document {
         new: Option<usize>,
         kind: Kind,
         text: &str,
+        mut runs: &[Run],
         emphasis: Option<&Range<usize>>,
         no_final_newline: bool,
         horizontal: usize,
@@ -767,7 +792,7 @@ impl Document {
         let available = usize::from(width).saturating_sub(gutter_width);
         let mut column = 0;
         let mut run = String::new();
-        let mut last_emphasized = false;
+        let mut last_style = normal;
         let mut started = false;
         let suffix = if no_final_newline {
             NO_FINAL_NEWLINE
@@ -781,14 +806,23 @@ impl Document {
                 .map(|(byte, ch)| (text.len() + byte, ch)),
         );
         for (byte, ch) in characters {
-            let highlighted = emphasis.is_some_and(|range| range.contains(&byte));
-            if highlighted != last_emphasized && !run.is_empty() {
-                spans.push(Span::styled(
-                    std::mem::take(&mut run),
-                    if last_emphasized { emphasized } else { normal },
-                ));
+            // Syntax and emphasis use source bytes, before expanding tabs,
+            // escaping controls or clipping by terminal cells.
+            while runs.first().is_some_and(|token| byte >= token.end) {
+                runs = &runs[1..];
             }
-            last_emphasized = highlighted;
+            let mut style = if emphasis.is_some_and(|range| range.contains(&byte)) {
+                emphasized
+            } else {
+                normal
+            };
+            if let Some(token) = runs.first() {
+                style = style.fg(token.foreground);
+            }
+            if style != last_style && !run.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut run), last_style));
+            }
+            last_style = style;
             let tab_spaces = 4 - column % 4;
             // Ordinary characters go straight into the viewport buffer. Tabs
             // and escaped controls stream their display chars without creating
@@ -824,10 +858,7 @@ impl Document {
             }
         }
         if !run.is_empty() {
-            spans.push(Span::styled(
-                run,
-                if last_emphasized { emphasized } else { normal },
-            ));
+            spans.push(Span::styled(run, last_style));
         }
         Line::from(spans).style(normal)
     }
@@ -1099,7 +1130,7 @@ mod tests {
     #[test]
     fn split_rows_align_uneven_replacements_and_keep_source_coordinates() {
         let patch = "@@ -1,5 +1,5 @@\n one\n-old2\n-old3\n+new2\n same\n-old5\n+new4\n+new5\n";
-        let document = Document::with_mode(patch, DiffMode::SideBySide);
+        let document = Document::with_mode(patch, DiffMode::SideBySide, "");
         let expected = [
             (Some(1), Some(1)),
             (Some(2), Some(2)),
@@ -1150,6 +1181,58 @@ mod tests {
         assert!(document.selected_line_range(fold, fold).is_err());
         assert!(Document::new("").selected_line_range(0, 0).is_err());
         assert!(document.selected_line_range(0, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn split_syntax_tracks_the_two_sources_and_expanded_context() {
+        let patch = "@@ -2,2 +2,2 @@\n-/* before\n+// after\n let id = 1;\n";
+        let mut document = Document::with_mode(patch, DiffMode::SideBySide, "file.rs");
+        let Row::Split(old, new) = document.row(2, 0, 120) else {
+            panic!()
+        };
+        assert_eq!(old.spans[1].style.fg, Some(Color::Gray));
+        assert_eq!(new.spans[1].style.fg, Some(Color::Magenta));
+        document.set_mode(DiffMode::Unified);
+        assert_eq!(
+            document.line(3, 0, 80).spans[1].style.fg,
+            Some(Color::Magenta)
+        );
+
+        let context =
+            Document::prepare_context("fn f() {\n// after\nlet id = 1;\n".into(), "file.rs");
+        document.provide_prepared(context).unwrap();
+        assert_eq!(
+            document.toggle(0, true, true),
+            ExpandResult::Changed { anchor: 0 }
+        );
+        assert_eq!(
+            document.line(0, 0, 80).spans[1].style.fg,
+            Some(Color::Magenta)
+        );
+        document.set_mode(DiffMode::SideBySide);
+        let Row::Split(old, new) = document.row(0, 0, 120) else {
+            panic!()
+        };
+        assert_eq!(old.spans, new.spans);
+    }
+
+    #[test]
+    fn syntax_and_emphasis_use_source_bytes_before_unicode_clipping_and_escaping() {
+        let patch = "@@ -1 +1 @@\n-\tlet s = \"中文a\u{1b}\";\n+\tlet s = \"中文b\u{1b}\";\n\\ No newline at end of file\n";
+        let document = Document::with_mode(patch, DiffMode::Unified, "file.rs");
+        let line = document.line(1, 14, 55);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered, "        1 +  文b\\u{1b}\"; [no final newline]");
+        assert!(line.width() <= 55);
+        let edited = line.spans.iter().find(|s| s.content == "b").unwrap();
+        assert_eq!(edited.style.fg, Some(Color::Green));
+        assert_eq!(edited.style.bg, Some(Color::Green));
+        assert!(edited
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::UNDERLINED));
+        assert_eq!(line.spans.last().unwrap().content, NO_FINAL_NEWLINE);
+        assert!(line.spans.last().unwrap().style.add_modifier.is_empty());
     }
 
     #[test]
@@ -1455,7 +1538,7 @@ mod tests {
     #[test]
     fn loaded_last_context_line_keeps_its_missing_newline_marker() {
         let mut document = Document::new("@@ -1 +1 @@\n-old\n+new\n");
-        let prepared = Document::prepare_context("new\nlast".into());
+        let prepared = Document::prepare_context("new\nlast".into(), "");
         assert_eq!(prepared.source.starts, vec![0, 4]);
         document.provide_prepared(prepared).unwrap();
         document.toggle(2, false, true);

@@ -12,4 +12,5 @@ pub mod ui;
 pub mod watch;
 
 mod runtime;
+mod syntax;
 mod text_selection;

@@ -91,6 +91,12 @@ Refresh restores the selected source line when it still exists. Inserted/deleted
 lines follow Herdr's theme, with bounded inline emphasis for edited portions of
 paired lines.
 
+Diffs use bundled [syntect](https://github.com/trishume/syntect) grammars from
+[two-face](https://docs.rs/two-face/) and the active Herdr palette. No external
+pager is required. Unknown languages, very long lines and content beyond the
+[highlighting limits](docs/performance.md#folded-diff-viewer) keep regular diff
+colors. Run `./bin/herdr-git-panel --syntax-licenses` for asset credits.
+
 Drag with the left mouse button anywhere in the panel or diff popup to select
 displayed text; releasing copies it without holding Shift. This copies the visible
 characters, including line numbers and borders within the selection. Clicks activate

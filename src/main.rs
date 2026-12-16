@@ -47,8 +47,12 @@ fn run() -> Result<()> {
             host::register()?;
             ui::run(repo, host::Config::load()?)
         }
+        "--syntax-licenses" => {
+            println!("{}", two_face::acknowledgement::listing().to_md());
+            Ok(())
+        }
         "--help" | "-h" => {
-            println!("herdr-git-panel [panel [--repo PATH] | toggle | auto-open | diff | setup]");
+            println!("herdr-git-panel [panel [--repo PATH] | toggle | auto-open | diff | setup | --syntax-licenses]");
             Ok(())
         }
         other => bail!("Unknown command: {other}"),
