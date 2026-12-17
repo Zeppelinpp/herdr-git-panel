@@ -19,9 +19,15 @@ fn agent(pane: &str, kind: &str, status: &str) -> Value {
         "workspace_id":"w1","tab_id":"w1:t1","terminal_id":format!("term-{pane}"),"revision":3})
 }
 
+fn other_workspace() -> Value {
+    let mut target = agent("w2:elsewhere", "codex", "idle");
+    target["workspace_id"] = json!("w2");
+    target["tab_id"] = json!("w2:t1");
+    target["tokens"] = json!({"thread_title": "Review changes"});
+    target
+}
+
 fn agents() -> Vec<Value> {
-    let mut other_workspace = agent("w2:elsewhere", "codex", "idle");
-    other_workspace["workspace_id"] = json!("w2");
     let mut not_ready = agent("w1:not-ready", "codex", "idle");
     not_ready["interactive_ready"] = json!(false);
     let mut launching = agent("w1:launching", "codex", "idle");
@@ -36,7 +42,7 @@ fn agents() -> Vec<Value> {
         agent("w1:unknown", "codex", "unknown"),
         agent("w1:plugin", "codex", "idle"),
         agent("w1:suspended", "codex", "idle"),
-        other_workspace,
+        other_workspace(),
         not_ready,
         launching,
     ]
@@ -45,13 +51,24 @@ fn agents() -> Vec<Value> {
 fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>) -> Value {
     let method = request["method"].as_str().unwrap();
     let result = match method {
-        "agent.list" => json!({"agents": agents()}),
+        "session.snapshot" => json!({"snapshot": {
+            "workspaces": [
+                {"workspace_id":"w2", "label":"Other"},
+                {"workspace_id":"w1", "label":"Current"}
+            ],
+            "agents": agents()
+        }}),
         "agent.get" => {
             if mode == "closed" {
                 return json!({"error":{"code":"pane_not_found","message":"Pane closed"}});
             }
-            let mut target = agent("w1:codex", "codex", "idle");
+            let mut target = match request["params"]["target"].as_str().unwrap() {
+                "w1:codex" => agent("w1:codex", "codex", "idle"),
+                "w2:elsewhere" => other_workspace(),
+                unexpected => panic!("Unexpected target: {unexpected}"),
+            };
             match mode {
+                "moved" => target["workspace_id"] = json!("w3"),
                 "replaced" => {
                     target["terminal_id"] = json!("replacement");
                 }
@@ -91,7 +108,7 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
         "pane.focus" if mode == "focus_failed" => {
             return json!({"error":{"code":"pane_not_found","message":"Pane closed"}});
         }
-        "pane.focus" => json!({"type":"pane_info","pane":{"pane_id":"w1:codex"}}),
+        "pane.focus" => json!({"type":"pane_info","pane":{"pane_id":request["params"]["pane_id"]}}),
         _ => panic!("Unexpected Herdr request: {request}"),
     };
     json!({"result": result})
@@ -101,7 +118,10 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
 fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
     for mode in [
         "success",
+        "cross_workspace",
         "popup",
+        "moved",
+        "self",
         "focus_failed",
         "replaced",
         "revision",
@@ -190,14 +210,16 @@ fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
                 )
             })
             .collect();
-        let paste = (
-            "pane.send_text",
-            json!({"pane_id":"w1:codex", "text": payload()}),
-        );
+        let pane = if matches!(mode, "cross_workspace" | "popup") {
+            "w2:elsewhere"
+        } else {
+            "w1:codex"
+        };
+        let paste = ("pane.send_text", json!({"pane_id":pane, "text": payload()}));
         match mode {
-            "success" | "popup" | "focus_failed" => assert_eq!(
+            "success" | "cross_workspace" | "popup" | "focus_failed" => assert_eq!(
                 writes,
-                [paste, ("pane.focus", json!({"pane_id":"w1:codex"}))],
+                [paste, ("pane.focus", json!({"pane_id":pane}))],
                 "{mode}"
             ),
             "uncertain" => assert_eq!(writes, [paste]),
@@ -237,20 +259,31 @@ fn agent_delivery_probe() {
             .iter()
             .map(|target| target.pane_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["w1:claude", "w1:codex", "w1:gemini", "w1:pi"]
+        vec![
+            "w2:elsewhere",
+            "w1:codex",
+            "w1:claude",
+            "w1:pi",
+            "w1:gemini"
+        ]
     );
-    let target = targets
-        .iter()
-        .find(|target| target.pane_id == "w1:codex")
-        .unwrap();
+    assert_eq!(targets[0].name, "Review changes");
+    let mut target = if matches!(mode.as_str(), "cross_workspace" | "popup" | "moved") {
+        targets[0].clone()
+    } else {
+        targets[1].clone()
+    };
+    if mode == "self" {
+        target.pane_id = "w1:plugin".into();
+    }
     let oversized = "x".repeat(128 * 1024 + 1);
     let text = match mode.as_str() {
         "unsafe" => "unsafe\u{1b}[201~\r",
         "oversize" => oversized.as_str(),
         _ => payload(),
     };
-    let result = send_selection(target, text);
-    if matches!(mode.as_str(), "success" | "popup") {
+    let result = send_selection(&target, text);
+    if matches!(mode.as_str(), "success" | "cross_workspace" | "popup") {
         assert!(matches!(result.unwrap(), SelectionDelivery::Focused));
     } else if mode == "focus_failed" {
         let SelectionDelivery::FocusFailed(error) = result.unwrap() else {
@@ -260,7 +293,10 @@ fn agent_delivery_probe() {
     } else {
         let error = format!("{:#}", result.unwrap_err());
         match mode.as_str() {
-            "replaced" | "revision" => assert!(error.contains("changed occupants"), "{error}"),
+            "self" => assert!(error.contains("current pane"), "{error}"),
+            "replaced" | "revision" | "moved" => {
+                assert!(error.contains("changed occupants"), "{error}")
+            }
             "closed" => assert!(error.contains("no longer available"), "{error}"),
             "blocked" => assert!(error.contains("no longer ready"), "{error}"),
             "background" => assert!(error.contains("foreground"), "{error}"),

@@ -120,7 +120,10 @@ pub fn rpc(method: &str, params: Value) -> Result<Value> {
         .context("Herdr returned no result")
 }
 
-/// A ready agent in the caller's workspace. Pane identity is rechecked before
+mod agent_tree;
+pub(crate) use agent_tree::AgentGroup;
+
+/// A ready agent on the caller's Herdr server. Pane identity is rechecked before
 /// delivery because a terminal may have closed or changed occupants meanwhile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentPane {
@@ -130,6 +133,7 @@ pub struct AgentPane {
     pub status: String,
     pub workspace_id: String,
     pub tab_id: String,
+    pub(crate) group: AgentGroup,
     pub(crate) terminal_id: String,
     pub(crate) revision: u64,
 }
@@ -172,30 +176,21 @@ fn ready_agent(value: &Value) -> Option<AgentPane> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let name = ["name", "label", "title", "terminal_title_stripped"]
-        .into_iter()
-        .find_map(string)
-        .unwrap_or_else(|| kind.to_string());
-    let name = name
-        .chars()
-        .flat_map(|character| {
-            if character.is_control() {
-                character.escape_default().collect::<Vec<_>>()
-            } else {
-                vec![character]
-            }
-        })
-        .collect();
     Some(AgentPane {
         pane_id: string("pane_id")?,
-        name,
+        name: display_text(kind),
         kind: kind.to_string(),
         status: status.to_string(),
         workspace_id: string("workspace_id")?,
         tab_id: string("tab_id")?,
+        group: AgentGroup::default(),
         terminal_id: string("terminal_id")?,
         revision: value.get("revision")?.as_u64()?,
     })
+}
+
+fn display_text(text: &str) -> String {
+    text.replace(char::is_control, " ")
 }
 
 fn foreground_agent(target: &AgentPane) -> Result<bool> {
@@ -273,24 +268,12 @@ fn process_matches_agent(process: &Value, kind: &str) -> bool {
 
 pub fn available_agents() -> Result<Vec<AgentPane>> {
     let (workspace, own_pane) = agent_context()?;
-    let result = rpc("agent.list", json!({}))?;
-    let agents = result
-        .get("agents")
-        .and_then(Value::as_array)
-        .context("Herdr returned no agent list")?;
-    let mut targets = Vec::new();
-    for agent in agents {
-        let Some(target) = ready_agent(agent) else {
-            continue;
-        };
-        if target.workspace_id == workspace
-            && own_pane.as_deref() != Some(target.pane_id.as_str())
-            && foreground_agent(&target).unwrap_or(false)
-        {
-            targets.push(target);
-        }
-    }
-    targets.sort_by(|a, b| (&a.name, &a.pane_id).cmp(&(&b.name, &b.pane_id)));
+    let result = rpc("session.snapshot", json!({}))?;
+    let mut targets = agent_tree::targets(&result["snapshot"], &workspace)?;
+    targets.retain(|target| {
+        own_pane.as_deref() != Some(target.pane_id.as_str())
+            && foreground_agent(target).unwrap_or(false)
+    });
     Ok(targets)
 }
 
@@ -302,7 +285,7 @@ pub enum SelectionDelivery {
 
 /// Paste into a revalidated agent's draft, then focus the pane for editing.
 pub fn send_selection(target: &AgentPane, text: &str) -> Result<SelectionDelivery> {
-    let (workspace, own_pane) = agent_context()?;
+    let (_, own_pane) = agent_context()?;
     if text.len() > 128 * 1024 {
         bail!("Selection exceeds the 128 KiB delivery limit; select fewer lines");
     }
@@ -313,8 +296,8 @@ pub fn send_selection(target: &AgentPane, text: &str) -> Result<SelectionDeliver
     {
         bail!("Selection is empty or contains unsupported control characters");
     }
-    if target.workspace_id != workspace || own_pane.as_deref() == Some(target.pane_id.as_str()) {
-        bail!("The target is outside this workspace or is the current pane");
+    if own_pane.as_deref() == Some(target.pane_id.as_str()) {
+        bail!("The target is the current pane");
     }
     let result = rpc("agent.get", json!({"target": target.pane_id}))
         .context("The selected agent is no longer available; reopen the target list")?;

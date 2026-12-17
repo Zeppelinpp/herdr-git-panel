@@ -1,5 +1,6 @@
 //! Target selection and asynchronous delivery of one immutable diff selection.
 use crate::{
+    graph::truncate,
     host::{self, AgentPane, SelectionDelivery},
     theme::NAVIGATION,
 };
@@ -7,7 +8,8 @@ use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style},
+    style::{Color, Style, Stylize},
+    text::{Line, Span},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
@@ -15,6 +17,64 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
 };
+use unicode_width::UnicodeWidthStr;
+
+/// Keep selection in agent indices. Only the view knows about heading rows.
+#[derive(Default)]
+struct TargetRows {
+    items: Vec<ListItem<'static>>,
+    positions: Vec<usize>,
+}
+
+impl TargetRows {
+    fn build(targets: &[AgentPane], width: usize) -> Self {
+        let mut rows = Self::default();
+        for root in targets.chunk_by(|a, b| a.group.root_id == b.group.root_id) {
+            rows.items.push(ListItem::new(Span::styled(
+                root[0].group.root_label.clone(),
+                Style::new().fg(Color::Magenta).bold(),
+            )));
+            let mut spaces = root
+                .chunk_by(|a, b| a.workspace_id == b.workspace_id)
+                .peekable();
+            while let Some(space) = spaces.next() {
+                let last_space = spaces.peek().is_none();
+                let indent = if let Some(label) = &space[0].group.worktree {
+                    let branch = if last_space { "└─ " } else { "├─ " };
+                    rows.items.push(ListItem::new(Span::styled(
+                        format!("{branch}{label}"),
+                        Style::new().fg(Color::Cyan).bold(),
+                    )));
+                    if last_space {
+                        "   "
+                    } else {
+                        "│  "
+                    }
+                } else {
+                    ""
+                };
+                for (i, target) in space.iter().enumerate() {
+                    let last = i + 1 == space.len() && (last_space || !indent.is_empty());
+                    let branch = if last { "└─ " } else { "├─ " };
+                    let prefix = format!("{indent}{branch}");
+                    let detail = format!("  {} {}  {}", target.kind, target.status, target.pane_id)
+                        .replace(char::is_control, " ");
+                    let title = truncate(
+                        &target.name,
+                        width.saturating_sub(prefix.width() + detail.width()),
+                    );
+                    rows.positions.push(rows.items.len());
+                    rows.items.push(ListItem::new(Line::from(vec![
+                        Span::styled(prefix, Style::new().fg(Color::DarkGray)),
+                        Span::raw(title),
+                        Span::styled(detail, Style::new().fg(Color::Gray)),
+                    ])));
+                }
+            }
+        }
+        rows
+    }
+}
 
 enum Update {
     Targets(Vec<AgentPane>),
@@ -86,6 +146,7 @@ impl Delivery {
         if self.receiver.is_some() {
             return;
         }
+        self.hide();
         self.loading = true;
         self.error.clear();
         self.spawn(|| host::available_agents().map(Update::Targets));
@@ -124,8 +185,13 @@ impl Delivery {
         match result {
             Ok(Update::Targets(targets)) => {
                 self.retry_required = false;
+                self.selected = self
+                    .targets
+                    .get(self.selected)
+                    .and_then(|previous| targets.iter().position(|t| t.pane_id == previous.pane_id))
+                    .or_else(|| targets.iter().position(|t| t.group.current))
+                    .unwrap_or(0);
                 self.targets = targets;
-                self.selected = self.selected.min(self.targets.len().saturating_sub(1));
             }
             Ok(Update::Sent(label, outcome)) => return Progress::Sent(label, outcome),
             Err(error) => {
@@ -202,9 +268,8 @@ impl Delivery {
             return;
         }
         let width = area.width.min(90);
-        let height = area
-            .height
-            .min((self.targets.len() as u16).saturating_add(5).clamp(6, 16));
+        let tree = TargetRows::build(&self.targets, usize::from(width - 2));
+        let height = area.height.min((tree.items.len() + 5).clamp(7, 20) as u16);
         let popup = Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -223,8 +288,6 @@ impl Delivery {
             Constraint::Length(1),
         ])
         .split(inner);
-        self.hits.clear();
-        self.send_hit = Rect::default();
         if self.loading {
             frame.render_widget(Paragraph::new("Loading available agents…"), rows[0]);
         } else if self.targets.is_empty() {
@@ -235,34 +298,21 @@ impl Delivery {
             );
         } else {
             self.can_send = !self.retry_required;
-            let items = self
-                .targets
-                .iter()
-                .map(|target| {
-                    let text = format!(
-                        "{} · {} · {} · {}",
-                        target.pane_id, target.name, target.kind, target.status
-                    );
-                    ListItem::new(
-                        text.chars()
-                            .map(|ch| if ch.is_control() { ' ' } else { ch })
-                            .collect::<String>(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            self.list.select(Some(self.selected));
+            self.list.select(Some(tree.positions[self.selected]));
             frame.render_stateful_widget(
-                List::new(items).highlight_style(NAVIGATION),
+                List::new(tree.items)
+                    .scroll_padding(2)
+                    .highlight_style(NAVIGATION),
                 rows[0],
                 &mut self.list,
             );
-            for screen in 0..rows[0].height {
-                let index = self.list.offset() + usize::from(screen);
-                if index < self.targets.len() {
-                    self.hits.push((
-                        Rect::new(rows[0].x, rows[0].y + screen, rows[0].width, 1),
-                        index,
-                    ));
+            let offset = self.list.offset();
+            let visible = offset..offset + usize::from(rows[0].height);
+            for (index, position) in tree.positions.into_iter().enumerate() {
+                if visible.contains(&position) {
+                    let y = rows[0].y + (position - offset) as u16;
+                    self.hits
+                        .push((Rect::new(rows[0].x, y, rows[0].width, 1), index));
                 }
             }
         }
@@ -308,6 +358,12 @@ mod tests {
                     status: "idle".into(),
                     workspace_id: "w1".into(),
                     tab_id: "w1:t1".into(),
+                    group: host::AgentGroup {
+                        root_id: "w1".into(),
+                        root_label: "Project".into(),
+                        worktree: None,
+                        current: true,
+                    },
                     terminal_id: format!("term{i}"),
                     revision: 1,
                 })
@@ -344,6 +400,76 @@ mod tests {
         assert_eq!(picker.selected, 2);
         assert!(picker.receiver.is_none());
         assert!(picker.key(KeyEvent::from(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn space_and_worktree_headings_are_skipped_even_after_scrolling() {
+        let mut picker = picker();
+        picker.targets[1].workspace_id = "linked".into();
+        picker.targets[1].group.worktree = Some("Patch  fix".into());
+        picker.targets[2].workspace_id = "other".into();
+        picker.targets[2].group.root_id = "other".into();
+        picker.targets[2].group.root_label = "Other".into();
+        let mut terminal = Terminal::new(TestBackend::new(50, 11)).unwrap();
+        terminal.draw(|f| picker.render(f, f.area())).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for line in [
+            "Project",
+            "├─ Agent 1",
+            "└─ Patch  fix",
+            "   └─ Agent 2",
+            "Other",
+            "└─ Agent 3",
+        ] {
+            assert!(screen.contains(line), "missing {line} in {screen}");
+        }
+        assert_eq!(picker.hits.len(), 3);
+        picker.key(KeyCode::Char('j').into());
+        terminal.draw(|f| picker.render(f, f.area())).unwrap();
+        assert_eq!(picker.list.selected(), Some(3));
+
+        terminal.backend_mut().resize(50, 8);
+        picker.key(KeyCode::End.into());
+        terminal.draw(|f| picker.render(f, f.area())).unwrap();
+        assert_eq!(picker.list.selected(), Some(5));
+        assert_eq!(picker.hits.len(), 2);
+        let click = |row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        picker.mouse(click(2)); // Other Space heading
+        assert_eq!(picker.selected, 2);
+        picker.mouse(click(1)); // Agent in the linked worktree
+        assert_eq!(picker.selected, 1);
+        assert!(picker.receiver.is_none());
+    }
+
+    #[test]
+    fn discovery_prefers_current_space_then_keeps_the_chosen_pane_on_refresh() {
+        let mut picker = picker();
+        let mut targets = std::mem::take(&mut picker.targets);
+        targets[0].group.current = false;
+        let load = |picker: &mut Delivery, targets| {
+            let (sender, receiver) = mpsc::channel();
+            picker.receiver = Some(receiver);
+            sender.send(Ok(Update::Targets(targets))).unwrap();
+            assert!(matches!(picker.poll(), Progress::Changed));
+        };
+        load(&mut picker, targets.clone());
+        assert_eq!(picker.selected, 1);
+        picker.key(KeyCode::Home.into());
+        targets.rotate_left(1);
+        load(&mut picker, targets);
+        assert_eq!(picker.selected, 2);
+        assert_eq!(picker.targets[picker.selected].pane_id, "w1:p1");
     }
 
     #[test]

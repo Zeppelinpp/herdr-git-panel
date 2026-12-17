@@ -8,7 +8,7 @@ A Git sidebar for [Herdr](https://herdr.dev), with searchable branches, commit h
 - **Working-tree changes:** browse unstaged, staged and untracked files. The selected file's diff appears directly below the file lists.
 - **Review changes:** open a file browser beside a syntax-highlighted diff, switch between unified and side-by-side, and navigate files without closing the popup.
 - **Browse MRs and PRs:** see requests for the checked-out branch, browse recent repository requests and open details by number.
-- **Send selected changes to an agent:** select diff lines and press `p` to choose an available Herdr agent pane in the current workspace.
+- **Send a diff location to an agent:** select diff lines and press `p` to choose an available agent in any Space on the current Herdr server.
 - **Committed changes:** see file statistics between the selected comparison branch and the current branch.
 - **Commit history:** browse a colored branch/merge graph. Expand multiple commits independently to inspect their file statistics and diffs. History starts collapsed to leave more room for working-tree changes.
 - **Commit:** enter a title and multiline description. Stage all changes, or commit only files already staged.
@@ -132,9 +132,15 @@ Selections above 192 KiB of UTF-8 text are rejected without changing the clipboa
 
 In either diff view, press `v` and move with arrows or `j` / `k` to select source lines
 for an agent. Shift-click can also extend that range when the terminal forwards it.
-Press `p` to choose an idle or done
-agent in the current workspace, then `Enter` or **Send** to paste the selection
-into its input as `/absolute/path/to/file.rs:L12-L18`. On success, the diff popup
+Press `p` to list ready, foreground agents (`idle` or `done`) across the current
+Herdr server. The picker follows Herdr's Space and tab order, nesting linked
+worktrees under their primary Space when it is open. It initially selects an
+agent in the current Space when available. Use the arrows or `j` / `k` to move
+between agents, skipping headings. Press `r` to refresh and keep the same pane
+selected if it is still available.
+
+Press `Enter` or **Send** to paste the source location into the selected agent's
+input as `/absolute/path/to/file.rs:L12-L18`. On success, the diff popup
 closes if open and focus moves to the agent pane. The first and last selected
 lines on the new side set the range. Deleted rows and fold markers are skipped
 when finding the endpoints. A selection needs at least one added or context line.
