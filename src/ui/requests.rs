@@ -111,6 +111,7 @@ struct Filtered {
 
 pub(crate) struct Manager {
     client: Client,
+    nerd_font: bool,
     branch: String,
     associated: Load<Vec<Request>>,
     branch_checked: Instant,
@@ -160,6 +161,7 @@ impl Manager {
             branch_checked: Instant::now(),
             retry_available: true,
             client,
+            nerd_font: cfg.nerd_font,
             branch: branch.into(),
             recent: Load::Idle,
             branches: Vec::new(),
@@ -559,7 +561,7 @@ impl Manager {
         let mut line = Line::default();
         if let Load::Ready(items) = &self.associated {
             for request in items.iter().take(3) {
-                let (icon, _, color) = state_label(request.state);
+                let (icon, _, color) = state_label(request.state, self.nerd_font);
                 line.push_span(Span::styled(
                     format!("  {icon} {}", request.reference),
                     Style::new().fg(color),
@@ -630,7 +632,7 @@ impl Manager {
                 selection.select(Some(selection.selected().unwrap_or(0).min(items.len() - 1)));
                 frame.render_stateful_widget(
                     List::new(items.iter().map(|request| {
-                        let mut line = summary(request);
+                        let mut line = summary(request, self.nerd_font);
                         if self.filtered.is_none() {
                             line.push_span(Span::styled(format!(" → {}", request.target), MUTED));
                         }
@@ -705,7 +707,7 @@ impl Manager {
                     Load::Failed(error) => {
                         Text::styled(error.as_str(), Style::new().fg(Color::Yellow))
                     }
-                    Load::Ready(request) => details(request),
+                    Load::Ready(request) => details(request, self.nerd_font),
                 };
                 let paragraph = Paragraph::new(content).wrap(Wrap { trim: false });
                 *limit = paragraph
@@ -737,16 +739,18 @@ impl Manager {
     }
 }
 
-fn state_label(state: State) -> (&'static str, &'static str, Color) {
-    match state {
-        State::Open => ("●", "Open  ", Color::Green),
-        State::Merged => ("✓", "Merged", Color::Magenta),
-        State::Closed => ("×", "Closed", Color::Red),
-    }
+fn state_label(state: State, nerd_font: bool) -> (&'static str, &'static str, Color) {
+    // Nerd Fonts Octicons: git-pull-request, git-merge, git-pull-request-closed.
+    let (plain, octicon, label, color) = match state {
+        State::Open => ("●", "\u{f407}", "Open  ", Color::Green),
+        State::Merged => ("✓", "\u{f419}", "Merged", Color::Magenta),
+        State::Closed => ("×", "\u{f4dc}", "Closed", Color::Red),
+    };
+    (if nerd_font { octicon } else { plain }, label, color)
 }
 
-fn summary(request: &Request) -> Line<'_> {
-    let (icon, label, color) = state_label(request.state);
+fn summary(request: &Request, nerd_font: bool) -> Line<'_> {
+    let (icon, label, color) = state_label(request.state, nerd_font);
     Line::from(vec![
         Span::styled(format!("{icon} {label}"), Style::new().fg(color)),
         Span::styled(format!(" {} ", request.reference), MUTED),
@@ -754,9 +758,9 @@ fn summary(request: &Request) -> Line<'_> {
     ])
 }
 
-fn details(request: &Request) -> Text<'_> {
+fn details(request: &Request, nerd_font: bool) -> Text<'_> {
     let mut content = Text::from(vec![
-        summary(request),
+        summary(request, nerd_font),
         Line::styled(
             format!(
                 "@{} · {} → {}",
@@ -802,6 +806,25 @@ mod tests {
         manager.branch_only = true;
         manager.recent = Load::Ready(Vec::new());
         manager
+    }
+
+    #[test]
+    fn nerd_font_icons_preserve_the_width_of_the_three_request_header() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = branch_manager(root.path());
+        manager.associated = Load::Ready(vec![
+            item(14, State::Closed),
+            item(13, State::Merged),
+            item(12, State::Open),
+        ]);
+        let plain = manager.branch_status();
+        manager.nerd_font = true;
+        let icons = manager.branch_status();
+        assert_eq!(icons.width(), plain.width());
+        assert_eq!(
+            icons.to_string(),
+            "  \u{f4dc} !14  \u{f419} !13  \u{f407} !12"
+        );
     }
 
     #[test]

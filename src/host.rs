@@ -29,6 +29,7 @@ pub struct Config {
     pub push_key: String,
     pub history_limit: usize,
     pub auto_refresh: bool,
+    pub nerd_font: bool,
     pub default_remote: String,
     pub hosts: HashMap<String, String>,
 }
@@ -41,6 +42,7 @@ impl Default for Config {
             push_key: "ctrl+p".into(),
             history_limit: 150,
             auto_refresh: true,
+            nerd_font: false,
             default_remote: "origin".into(),
             hosts: HashMap::new(),
         }

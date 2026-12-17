@@ -151,6 +151,9 @@ Use the **1 Commit** and **2 MRs** tabs at the top, or press `1` / `2` outside
 text inputs. Switching pages keeps the commit draft, MR selection and filters.
 The icons beside the tabs show up to three requests from the current worktree's
 branch in the same project: **● Open**, **✓ Merged**, **× Closed**.
+If your terminal uses a recent Nerd Font, set `"nerd_font": true` in
+`config.json` for pull request, merge and closed request icons in the header,
+list and details. Leave it off if the icons appear as boxes.
 
 ![MRs page showing recent requests, their target branches and the selected open request !145](docs/mrs-preview.png)
 
@@ -334,6 +337,7 @@ Create or edit `config.json`, then close and reopen the panel. A complete exampl
   "push_key": "ctrl+p",
   "history_limit": 150,
   "auto_refresh": true,
+  "nerd_font": false,
   "default_remote": "origin",
   "hosts": {
     "git.kingdee.com": "gitlab",
@@ -350,6 +354,7 @@ Create or edit `config.json`, then close and reopen the panel. A complete exampl
 | `push_key` | `ctrl+p` | Opens push confirmation. Use one key (a character, `space`, `enter` or a function key) with optional `ctrl`, `alt`, `shift` or `super` modifiers, e.g. `alt+f8`. Invalid bindings are ignored. |
 | `history_limit` | `150` | Commits loaded initially and per “Load older commits” action. Must be greater than zero. |
 | `auto_refresh` | `true` | Automatically refresh local changes. Set to `false` to refresh manually with `Ctrl+R`. |
+| `nerd_font` | `false` | Use Nerd Fonts Octicons for MR and PR states. Requires a compatible terminal font. |
 | `default_remote` | `origin` | MR / PR form fallback when the comparison has no push destination. |
 | `hosts` | `{}` | Map self-hosted Git server hostnames to `gitlab` or `github`. |
 
