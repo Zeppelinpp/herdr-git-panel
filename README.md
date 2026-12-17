@@ -167,8 +167,14 @@ and does not change the Git comparison or push destination.
   or `#42`, then press `Enter`. This also works outside the latest 30.
 - Details include status, author, source and target, URL and description.
   Scroll with `j` / `k`, page keys or the mouse wheel. `Esc` returns one level.
-- `r` refreshes the current list or detail. `Ctrl+R` on the main panel refreshes
-  the branch summary.
+- `r` in a list refreshes both the list and the branch summary, even with a
+  target filter. In details it refreshes only that request. `Ctrl+R` on the
+  Commit page refreshes the branch summary.
+
+Opening MRs checks the branch summary again if it failed or is at least a
+minute old. A failed summary query retries once after five seconds. If a
+filtered Branch view finds requests while the summary is empty or failed,
+the panel rechecks the branch across all targets.
 
 Press `Shift+D` from the list or details to review the selected request. Press
 `s` to switch between unified and side-by-side diffs, or `Esc` to return to the

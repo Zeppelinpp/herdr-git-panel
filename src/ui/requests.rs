@@ -22,8 +22,11 @@ use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
+    time::{Duration, Instant},
 };
 
+const BRANCH_MAX_AGE: Duration = Duration::from_secs(60);
+const BRANCH_RETRY_DELAY: Duration = Duration::from_secs(5);
 const REVIEW_KEY: &str = "Shift+D";
 const ACCENT: Style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
 const MUTED: Style = Style::new().fg(Color::Gray);
@@ -110,6 +113,8 @@ pub(crate) struct Manager {
     client: Client,
     branch: String,
     associated: Load<Vec<Request>>,
+    branch_checked: Instant,
+    retry_available: bool,
     recent: Load<Vec<Request>>,
     branch_only: bool,
     branches: Vec<String>,
@@ -152,6 +157,8 @@ impl Manager {
         };
         Self {
             associated: client.list(Some(branch.into()), None),
+            branch_checked: Instant::now(),
+            retry_available: true,
             client,
             branch: branch.into(),
             recent: Load::Idle,
@@ -171,7 +178,9 @@ impl Manager {
     }
 
     pub(crate) fn after_creation(&mut self) {
-        self.associated = self.client.list(Some(self.branch.clone()), None);
+        // A query started before creation cannot reliably include the new MR.
+        self.associated = Load::Idle;
+        self.refresh_branch();
         self.recent = Load::Idle;
         if let Some(filter) = &mut self.filtered {
             filter.data = Load::Idle;
@@ -181,7 +190,13 @@ impl Manager {
     pub(crate) fn refresh_branch(&mut self) {
         if !matches!(self.associated, Load::Loading(_)) {
             self.associated = self.client.list(Some(self.branch.clone()), None);
+            self.retry_available = true;
         }
+    }
+
+    pub(crate) fn retry_wait(&self) -> Option<Duration> {
+        (self.retry_available && matches!(self.associated, Load::Failed(_)))
+            .then(|| BRANCH_RETRY_DELAY.saturating_sub(self.branch_checked.elapsed()))
     }
 
     pub(crate) fn update_branches(&mut self, snapshot: &Snapshot) {
@@ -261,11 +276,20 @@ impl Manager {
     }
 
     pub(crate) fn open(&mut self) {
+        if self.branch_checked.elapsed() >= BRANCH_MAX_AGE
+            || matches!(self.associated, Load::Failed(_))
+        {
+            self.refresh_branch();
+        }
+        self.ensure_loaded();
+    }
+
+    pub(crate) fn ensure_loaded(&mut self) {
         if matches!(self.recent, Load::Idle) {
             self.recent = self.client.list(None, None);
         }
         if matches!(self.current(), Load::Idle) {
-            self.refresh();
+            self.refresh_list();
         }
     }
 
@@ -297,16 +321,14 @@ impl Manager {
         });
     }
 
-    fn refresh(&mut self) {
+    fn refresh_list(&mut self) {
         if matches!(self.current(), Load::Loading(_)) {
             return;
         }
         if let Some(filtered) = &mut self.filtered {
             let source = self.branch_only.then(|| self.branch.clone());
             filtered.data = self.client.list(source, Some(filtered.target.clone()));
-        } else if self.branch_only {
-            self.refresh_branch();
-        } else {
+        } else if !self.branch_only {
             self.recent = self.client.list(None, None);
         }
     }
@@ -324,15 +346,36 @@ impl Manager {
 
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = self.review.poll();
-        changed |= self.associated.poll();
+        let branch_changed = self.associated.poll();
+        if branch_changed {
+            self.branch_checked = Instant::now();
+        }
         changed |= self.recent.poll();
-        if let Some(filtered) = &mut self.filtered {
-            changed |= filtered.data.poll();
+        let filter_changed = self.filtered.as_mut().is_some_and(|f| f.data.poll());
+        changed |= branch_changed || filter_changed;
+
+        // Either response can arrive first. A branch hit is evidence to retry,
+        // never a replacement for the summary across all targets.
+        let check_filter = filter_changed || (branch_changed && self.retry_available);
+        if self.retry_wait() == Some(Duration::ZERO)
+            || (check_filter && self.filter_found_missing_branch())
+        {
+            self.refresh_branch();
+            self.retry_available = false;
+            changed = true;
         }
         if let Some(Overlay::Detail { result, .. }) = &mut self.overlay {
             changed |= result.poll();
         }
         changed
+    }
+
+    fn filter_found_missing_branch(&self) -> bool {
+        self.branch_only
+            && self.filtered.is_some()
+            && matches!(self.current(), Load::Ready(items) if !items.is_empty())
+            && (matches!(&self.associated, Load::Ready(items) if items.is_empty())
+                || matches!(self.associated, Load::Failed(_)))
     }
 
     fn current(&self) -> &Load<Vec<Request>> {
@@ -452,7 +495,10 @@ impl Manager {
                 }
                 KeyCode::Char('t') => self.open_target(),
                 KeyCode::Char('x') => self.set_target(String::new()),
-                KeyCode::Char('r') => self.refresh(),
+                KeyCode::Char('r') => {
+                    self.refresh_branch();
+                    self.refresh_list();
+                }
                 KeyCode::Char('g') => self.overlay = Some(Overlay::Goto(String::new())),
                 KeyCode::Enter => {
                     if let Some(number) = self.selected() {
@@ -745,6 +791,105 @@ mod tests {
             target: "main".into(),
             url: format!("https://gitlab.com/org/project/-/merge_requests/{number}"),
             description: "First paragraph\n".repeat(50) + "Last paragraph",
+        }
+    }
+
+    fn branch_manager(root: &std::path::Path) -> Manager {
+        let repo = Repo { path: root.into() };
+        let (wake, _) = mpsc::sync_channel(1);
+        let mut manager = Manager::new(&repo, "origin", "", &Config::default(), wake);
+        manager.branch = "topic".into();
+        manager.branch_only = true;
+        manager.recent = Load::Ready(Vec::new());
+        manager
+    }
+
+    #[test]
+    fn filtered_branch_hit_repairs_a_missing_summary_without_copying_the_filter() {
+        let root = tempfile::tempdir().unwrap();
+        for missing in [Load::Ready(Vec::new()), Load::Failed("offline".into())] {
+            let mut manager = branch_manager(root.path());
+            manager.associated = missing;
+            let (tx, rx) = mpsc::channel();
+            manager.filtered = Some(Filtered {
+                target: "main".into(),
+                data: Load::Loading(rx),
+            });
+            tx.send(Ok(vec![item(12, State::Merged)])).unwrap();
+            assert!(manager.poll());
+            assert_eq!(manager.selected(), Some(12));
+            assert!(matches!(manager.associated, Load::Loading(_)));
+            // The unfiltered response can also include requests to other targets.
+            let mut other = item(13, State::Open);
+            other.target = "release".into();
+            manager.associated = Load::Ready(vec![other, item(12, State::Merged)]);
+            assert_eq!(manager.branch_status().to_string(), "  ● !13  ✓ !12");
+            assert_eq!(manager.selected(), Some(12));
+        }
+    }
+
+    #[test]
+    fn slow_empty_summary_after_a_filter_hit_only_retries_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = branch_manager(root.path());
+        manager.filtered = Some(Filtered {
+            target: "main".into(),
+            data: Load::Ready(vec![item(12, State::Merged)]),
+        });
+        for attempt in 0..2 {
+            let (tx, rx) = mpsc::channel();
+            manager.associated = Load::Loading(rx);
+            tx.send(Ok(Vec::new())).unwrap();
+            assert!(manager.poll());
+            assert_eq!(matches!(manager.associated, Load::Loading(_)), attempt == 0);
+        }
+        assert_eq!(manager.retry_wait(), None);
+    }
+
+    #[test]
+    fn opening_mrs_rechecks_stale_results_but_local_updates_do_not() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = branch_manager(root.path());
+        manager.open();
+        assert!(matches!(manager.associated, Load::Ready(_)));
+        manager.branch_checked -= BRANCH_MAX_AGE;
+        manager.ensure_loaded();
+        assert!(matches!(manager.associated, Load::Ready(_)));
+        manager.open();
+        assert!(matches!(manager.associated, Load::Loading(_)));
+    }
+
+    #[test]
+    fn failed_branch_query_retries_once_without_recurring_polling() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = branch_manager(root.path());
+        manager.associated = Load::Failed("offline".into());
+        assert!(manager.retry_wait().is_some());
+        manager.branch_checked -= BRANCH_RETRY_DELAY;
+        assert!(manager.poll());
+        assert!(matches!(manager.associated, Load::Loading(_)));
+        manager.associated = Load::Failed("still offline".into());
+        assert_eq!(manager.retry_wait(), None);
+        assert!(!manager.poll());
+        manager.key(KeyCode::Char('r').into());
+        assert!(matches!(manager.associated, Load::Loading(_)));
+    }
+
+    #[test]
+    fn list_refresh_also_reloads_the_branch_summary_in_every_scope() {
+        let root = tempfile::tempdir().unwrap();
+        for branch_only in [false, true] {
+            for filtered in [false, true] {
+                let mut manager = branch_manager(root.path());
+                manager.branch_only = branch_only;
+                manager.filtered = filtered.then(|| Filtered {
+                    target: "main".into(),
+                    data: Load::Ready(vec![item(12, State::Merged)]),
+                });
+                manager.key(KeyCode::Char('r').into());
+                assert!(matches!(manager.current(), Load::Loading(_)));
+                assert!(matches!(manager.associated, Load::Loading(_)));
+            }
         }
     }
 

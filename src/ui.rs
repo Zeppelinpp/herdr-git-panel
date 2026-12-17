@@ -688,7 +688,7 @@ impl Panel {
         if let Some(manager) = &mut self.requests {
             manager.update_branches(snapshot);
             if self.page == Page::Requests {
-                manager.open();
+                manager.ensure_loaded();
             }
         }
     }
@@ -2537,7 +2537,7 @@ pub fn run(repo: Repo, cfg: Config) -> Result<()> {
             }
         }
         panel.draw_pending(&mut terminal)?;
-        // Only pending filesystem batches and preview selections need deadlines.
+        // Include the one-shot branch retry without adding periodic wakeups.
         let watch_timeout = if panel.busy() || panel.dialog.is_some() {
             None
         } else {
@@ -2550,8 +2550,17 @@ pub fn run(repo: Repo, cfg: Config) -> Result<()> {
                 Some(Dialog::Diff(browser)) => browser.wait(),
                 _ => None,
             };
+            let retry_wait = if pending_repo.is_none() {
+                panel
+                    .requests
+                    .as_ref()
+                    .and_then(requests::Manager::retry_wait)
+            } else {
+                None
+            };
             [
                 watch_timeout,
+                retry_wait,
                 panel.preview.wait(Instant::now()),
                 popup_wait,
             ]
