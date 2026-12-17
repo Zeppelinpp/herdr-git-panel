@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.8.1] - 2026-12-17
+
+### Added
+
+- Press `p` in either diff view to paste a file path and line range into a ready agent in any Space on the current Herdr server. The picker groups agents by Space, nests linked worktrees under their primary Space and selects a local agent first when available.
+- Set `"nerd_font": true` in `config.json` to use Nerd Font icons for MR and PR status in the header, list and details.
+
+### Fixed
+
+- Refresh stale or missing branch summaries when opening MRs. Pressing `r` in a filtered list now refreshes the summary across all targets, and failed summary queries retry once after five seconds.
+
 ## [0.8.0] - 2026-12-16
 
 ### Added
