@@ -1,5 +1,13 @@
 //! Read-only MR browsing. Each worktree/remote/branch owns its receivers, so
 //! replies from an old checkout cannot populate a new checkout's panel.
+mod detail;
+mod markdown;
+mod picker;
+
+use self::{
+    detail::Detail,
+    picker::{Mode, Picker},
+};
 use super::branch_picker::{BranchMode, BranchPicker};
 
 use crate::{
@@ -14,12 +22,12 @@ use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKin
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, Clear, List, ListState, Paragraph, Wrap},
     Frame,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
@@ -95,13 +103,8 @@ impl<T> Load<T> {
 
 enum Overlay {
     Target(Box<BranchPicker>),
-    Goto(String),
-    Detail {
-        number: u64,
-        result: Load<Request>,
-        scroll: u16,
-        limit: u16,
-    },
+    Search(Box<Picker>, Option<Box<Detail>>),
+    Detail(Box<Detail>),
 }
 
 struct Filtered {
@@ -230,10 +233,10 @@ impl Manager {
 
     fn start_review(&mut self) {
         let selected = match &self.overlay {
-            Some(Overlay::Detail {
-                result: Load::Ready(item),
-                ..
-            }) => item,
+            Some(Overlay::Detail(detail)) => {
+                let Some(item) = detail.request() else { return };
+                item
+            }
             None => {
                 let Load::Ready(items) = self.current() else {
                     return;
@@ -336,14 +339,65 @@ impl Manager {
     }
 
     fn detail(&mut self, number: u64) {
-        self.overlay = Some(Overlay::Detail {
-            number,
-            result: self
-                .client
-                .query(move |c| forge::get(&c.repo, &c.remote, &c.hosts, number)),
-            scroll: 0,
-            limit: 0,
-        });
+        if let Some(Overlay::Search(_, Some(detail))) = &self.overlay {
+            if detail.number == number {
+                self.close_search();
+                return;
+            }
+        }
+        self.overlay = Some(Overlay::Detail(Box::new(Detail::new(&self.client, number))));
+    }
+
+    fn open_search(&mut self, mode: Mode) {
+        let back = match self.overlay.take() {
+            Some(Overlay::Detail(detail)) => Some(detail),
+            _ => None,
+        };
+        self.overlay = Some(Overlay::Search(Box::new(Picker::new(mode)), back));
+        self.update_search();
+    }
+
+    fn close_search(&mut self) {
+        if let Some(Overlay::Search(_, back)) = self.overlay.take() {
+            self.overlay = back.map(Overlay::Detail);
+        }
+    }
+
+    fn update_search(&mut self) {
+        if !matches!(self.overlay, Some(Overlay::Search(..))) {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut loading = false;
+        for load in [&self.recent, &self.associated]
+            .into_iter()
+            .chain(self.filtered.iter().map(|f| &f.data))
+        {
+            match load {
+                Load::Ready(items) => candidates.extend(
+                    items
+                        .iter()
+                        .filter(|request| seen.insert(request.number))
+                        .cloned(),
+                ),
+                Load::Loading(_) => loading = true,
+                _ => (),
+            }
+        }
+        if let Some(Overlay::Search(picker, back)) = &mut self.overlay {
+            if let Some(request) = back.as_ref().and_then(|detail| detail.request()) {
+                if let Some(cached) = candidates
+                    .iter_mut()
+                    .find(|item| item.number == request.number)
+                {
+                    *cached = request.clone();
+                } else {
+                    candidates.push(request.clone());
+                }
+            }
+            picker.update(candidates, loading);
+        }
     }
 
     pub(crate) fn poll(&mut self) -> bool {
@@ -352,9 +406,9 @@ impl Manager {
         if branch_changed {
             self.branch_checked = Instant::now();
         }
-        changed |= self.recent.poll();
+        let recent_changed = self.recent.poll();
         let filter_changed = self.filtered.as_mut().is_some_and(|f| f.data.poll());
-        changed |= branch_changed || filter_changed;
+        changed |= branch_changed || recent_changed || filter_changed;
 
         // Either response can arrive first. A branch hit is evidence to retry,
         // never a replacement for the summary across all targets.
@@ -366,10 +420,14 @@ impl Manager {
             self.retry_available = false;
             changed = true;
         }
-        if let Some(Overlay::Detail { result, .. }) = &mut self.overlay {
-            changed |= result.poll();
+        let detail_changed = match &mut self.overlay {
+            Some(Overlay::Detail(detail) | Overlay::Search(_, Some(detail))) => detail.poll(),
+            _ => false,
+        };
+        if branch_changed || recent_changed || filter_changed || detail_changed {
+            self.update_search();
         }
-        changed
+        changed || detail_changed
     }
 
     fn filter_found_missing_branch(&self) -> bool {
@@ -415,11 +473,8 @@ impl Manager {
     pub(crate) fn paste(&mut self, value: &str) {
         if let Some(Overlay::Target(picker)) = &mut self.overlay {
             picker.paste(value);
-        } else if let Some(Overlay::Goto(query)) = &mut self.overlay {
-            let digits = value.trim().trim_start_matches(['!', '#']);
-            if query.len() + digits.len() <= 19 && digits.bytes().all(|c| c.is_ascii_digit()) {
-                query.push_str(digits);
-            }
+        } else if let Some(Overlay::Search(picker, _)) = &mut self.overlay {
+            picker.paste(value);
         }
     }
 
@@ -432,7 +487,15 @@ impl Manager {
             }
             return false;
         }
-        if !matches!(self.overlay, Some(Overlay::Target(_) | Overlay::Goto(_)))
+        if let Some(Overlay::Search(picker, _)) = &mut self.overlay {
+            if navigation == Some(KeyCode::Esc) {
+                self.close_search();
+            } else if let Some(number) = picker.key(key) {
+                self.detail(number);
+            }
+            return false;
+        }
+        if !matches!(self.overlay, Some(Overlay::Target(_)))
             && crate::keys::key_matches(key, REVIEW_KEY)
         {
             self.start_review();
@@ -456,36 +519,11 @@ impl Manager {
                     self.set_target(target);
                 }
             }
-            Some(Overlay::Goto(query)) => match code {
-                KeyCode::Char(c) if c.is_ascii_digit() && query.len() < 19 => query.push(c),
-                KeyCode::Backspace => {
-                    query.pop();
-                }
-                KeyCode::Enter => {
-                    if let Ok(number @ 1..) = query.parse::<u64>() {
-                        self.detail(number);
-                    }
-                }
-                _ => (),
-            },
-            Some(Overlay::Detail {
-                number,
-                result,
-                scroll,
-                limit,
-            }) => match code {
-                KeyCode::Char('r') if !matches!(result, Load::Loading(_)) => {
-                    let number = *number;
-                    self.detail(number);
-                }
-                KeyCode::Char('g') => self.overlay = Some(Overlay::Goto(String::new())),
-                KeyCode::Down => *scroll = scroll.saturating_add(1).min(*limit),
-                KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                KeyCode::PageDown => *scroll = scroll.saturating_add(10).min(*limit),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::Home => *scroll = 0,
-                KeyCode::End => *scroll = *limit,
-                _ => (),
+            Some(Overlay::Search(..)) => unreachable!(),
+            Some(Overlay::Detail(detail)) => match code {
+                KeyCode::Char('g') => self.open_search(Mode::Jump),
+                KeyCode::Char('/') => self.open_search(Mode::Search),
+                _ => detail.key(code, &self.client),
             },
             None => match code {
                 KeyCode::Tab | KeyCode::BackTab => {
@@ -501,7 +539,8 @@ impl Manager {
                     self.refresh_branch();
                     self.refresh_list();
                 }
-                KeyCode::Char('g') => self.overlay = Some(Overlay::Goto(String::new())),
+                KeyCode::Char('g') => self.open_search(Mode::Jump),
+                KeyCode::Char('/') => self.open_search(Mode::Search),
                 KeyCode::Enter => {
                     if let Some(number) = self.selected() {
                         self.detail(number);
@@ -524,6 +563,12 @@ impl Manager {
         if let Some(Overlay::Target(picker)) = &mut self.overlay {
             if let Some(target) = picker.mouse(mouse) {
                 self.set_target(target);
+            }
+            return;
+        }
+        if let Some(Overlay::Search(picker, _)) = &mut self.overlay {
+            if let Some(number) = picker.mouse(mouse) {
+                self.detail(number);
             }
             return;
         }
@@ -551,6 +596,11 @@ impl Manager {
                         self.selection.select(Some(index));
                         self.detail(number);
                     }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(Overlay::Detail(detail)) = &mut self.overlay {
+                    detail.click(mouse.column, mouse.row, &self.client);
                 }
             }
             _ => (),
@@ -650,6 +700,7 @@ impl Manager {
                 shortcut_hint(
                     &[
                         "g goto",
+                        "/ search",
                         &format!("{REVIEW_KEY} diff"),
                         "Enter details",
                         "j/k move",
@@ -671,52 +722,13 @@ impl Manager {
                     .map_or("", |filter| filter.target.as_str());
                 picker.render(frame, area, target);
             }
-            Some(Overlay::Goto(query)) => {
-                let bounds = super::dialog_area(area, 40, 5);
-                let block = Block::bordered()
-                    .title("Go to MR number")
-                    .border_style(ACCENT);
-                let inner = block.inner(bounds);
-                frame.render_widget(Clear, bounds);
-                frame.render_widget(block, bounds);
-                let hint = if !query.is_empty() && query.trim_matches('0').is_empty() {
-                    "Enter a positive number"
-                } else {
-                    "Enter open · Esc cancel"
-                };
-                frame.render_widget(Paragraph::new(format!(" {query}▏\n\n {hint}")), inner);
+            Some(Overlay::Search(picker, back)) => {
+                if let Some(detail) = back {
+                    detail.render(frame, area, self.nerd_font);
+                }
+                picker.render(frame, area);
             }
-            Some(Overlay::Detail {
-                number,
-                result,
-                scroll,
-                limit,
-            }) => {
-                let bounds = super::dialog_area(area, 94, area.height.saturating_sub(4));
-                let block = Block::bordered()
-                    .title(format!("MR {number}"))
-                    .title_bottom(format!(
-                        "{REVIEW_KEY} diff · Esc back · j/k scroll · g goto · r refresh"
-                    ))
-                    .border_style(ACCENT);
-                let inner = block.inner(bounds);
-                frame.render_widget(Clear, bounds);
-                frame.render_widget(block, bounds);
-                let content = match result {
-                    Load::Idle | Load::Loading(_) => Text::raw("Loading details…"),
-                    Load::Failed(error) => {
-                        Text::styled(error.as_str(), Style::new().fg(Color::Yellow))
-                    }
-                    Load::Ready(request) => details(request, self.nerd_font),
-                };
-                let paragraph = Paragraph::new(content).wrap(Wrap { trim: false });
-                *limit = paragraph
-                    .line_count(inner.width)
-                    .saturating_sub(inner.height as usize)
-                    .min(u16::MAX as usize) as u16;
-                *scroll = (*scroll).min(*limit);
-                frame.render_widget(paragraph.scroll((*scroll, 0)), inner);
-            }
+            Some(Overlay::Detail(detail)) => detail.render(frame, area, self.nerd_font),
             None => (),
         }
         let notice = match &self.review {
@@ -758,27 +770,6 @@ fn summary(request: &Request, nerd_font: bool) -> Line<'_> {
     ])
 }
 
-fn details(request: &Request, nerd_font: bool) -> Text<'_> {
-    let mut content = Text::from(vec![
-        summary(request, nerd_font),
-        Line::styled(
-            format!(
-                "@{} · {} → {}",
-                request.author, request.source, request.target
-            ),
-            MUTED,
-        ),
-        Line::styled(request.url.as_str(), Style::new().fg(Color::Blue)),
-        Line::default(),
-    ]);
-    if request.description.trim().is_empty() {
-        content.push_line(Line::styled("No description", MUTED));
-    } else {
-        content.extend(request.description.lines().map(Line::raw));
-    }
-    content
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,7 +785,7 @@ mod tests {
             source: "topic".into(),
             target: "main".into(),
             url: format!("https://gitlab.com/org/project/-/merge_requests/{number}"),
-            description: "First paragraph\n".repeat(50) + "Last paragraph",
+            description: "First paragraph\n\n".repeat(50) + "Last paragraph",
         }
     }
 
@@ -952,6 +943,107 @@ mod tests {
     }
 
     #[test]
+    fn slash_search_updates_the_bottom_prompt_and_opens_a_description_match() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = branch_manager(root.path());
+        let mut first = item(12, State::Open);
+        first.title = "Quartz indexing".into();
+        first.description = "Retries keep the queue intact".into();
+        let mut second = item(13, State::Open);
+        second.title = "Quartz metrics".into();
+        second.description = "Shows v0 counters".into();
+        let (tx, rx) = mpsc::channel();
+        manager.recent = Load::Loading(rx);
+        manager.associated = Load::Ready(vec![first.clone()]);
+
+        let mut terminal = Terminal::new(TestBackend::new(56, 20)).unwrap();
+        let mut draw = |manager: &mut Manager| -> Vec<String> {
+            terminal
+                .draw(|frame| manager.render(frame, frame.area()))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(56)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+                .collect()
+        };
+        manager.key(KeyCode::Char('/').into());
+        for ch in "qz".chars() {
+            manager.key(KeyCode::Char(ch).into());
+        }
+        assert!(draw(&mut manager)
+            .iter()
+            .any(|line| line.contains("1/1 matches")));
+        tx.send(Ok(vec![second, first])).unwrap();
+        assert!(manager.poll());
+        let rows = draw(&mut manager);
+        assert!(rows.iter().any(|line| line.contains("2/2 matches")));
+        assert!(rows[rows.len() - 2].contains("> qz"));
+        manager.paste(" retries");
+        let rows = draw(&mut manager);
+        assert!(rows.iter().any(|line| line.contains("1/2 matches")));
+        assert!(rows
+            .iter()
+            .any(|line| line.contains("Description: Retries keep the queue intact")));
+        manager.key(KeyCode::Enter.into());
+        let Some(Overlay::Detail(detail)) = &mut manager.overlay else {
+            panic!("expected description match to open");
+        };
+        assert_eq!(detail.number, 12);
+        let mut request = item(12, State::Open);
+        request.description = "## Rendered heading\n\n**Description body**".into();
+        detail.set_description(request);
+        manager.key(KeyCode::Char('/').into());
+        assert!(!manager.key(KeyCode::Esc.into()));
+        let detail_rows = draw(&mut manager);
+        assert!(detail_rows
+            .iter()
+            .any(|line| line.contains("Rendered heading")));
+        assert!(!detail_rows
+            .iter()
+            .any(|line| line.contains("## Rendered heading")));
+    }
+
+    #[test]
+    fn goto_prioritizes_the_exact_number_and_navigates_up_from_the_prompt() {
+        let root = tempfile::tempdir().unwrap();
+        let mut manager = branch_manager(root.path());
+        manager.recent = Load::Ready(vec![item(123, State::Open), item(12, State::Open)]);
+        manager.key(KeyCode::Char('g').into());
+        manager.paste("#12");
+        let mut terminal = Terminal::new(TestBackend::new(56, 20)).unwrap();
+        let mut draw = |manager: &mut Manager| {
+            terminal
+                .draw(|frame| manager.render(frame, frame.area()))
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .chunks(56)
+                .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let rows = draw(&mut manager);
+        assert!(rows.iter().any(|line| line.contains("▸ !12 ")));
+        manager.key(KeyCode::Up.into());
+        let rows = draw(&mut manager);
+        let row = rows
+            .iter()
+            .position(|line| line.contains("▸ !123 "))
+            .unwrap();
+        manager.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: row as u16,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(matches!(&manager.overlay, Some(Overlay::Detail(detail)) if detail.number == 123));
+    }
+
+    #[test]
     fn list_navigation_goto_and_escape_keep_the_two_scopes_separate() {
         let root = tempfile::tempdir().unwrap();
         let repo = Repo {
@@ -1004,11 +1096,11 @@ mod tests {
         manager.key(KeyCode::Backspace.into());
         manager.paste("!789");
         manager.key(KeyCode::Enter.into());
-        let Some(Overlay::Detail { number, result, .. }) = &mut manager.overlay else {
+        let Some(Overlay::Detail(detail)) = &mut manager.overlay else {
             panic!("goto must open a detail even outside the list");
         };
-        assert_eq!(*number, 789);
-        *result = Load::Ready(item(*number, State::Merged));
+        assert_eq!(detail.number, 789);
+        detail.set_description(item(detail.number, State::Merged));
         let top = draw(&mut manager);
         assert!(top.contains("@alex · topic → main") && !top.contains("Last paragraph"));
         manager.key(KeyCode::End.into());

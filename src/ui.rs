@@ -305,6 +305,10 @@ fn paint_input(frame: &mut Frame, area: Rect, input: &mut TextArea<'_>, title: &
         });
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    render_input(frame, inner, input, active);
+}
+
+fn render_input(frame: &mut Frame, inner: Rect, input: &mut TextArea<'_>, active: bool) {
     if inner.is_empty() {
         return;
     }

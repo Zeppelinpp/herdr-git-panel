@@ -1,5 +1,5 @@
 use herdr_git_panel::{
-    forge::{get, list, State},
+    forge::{commits, get, list, State},
     git::Repo,
 };
 use serde_json::json;
@@ -17,6 +17,9 @@ fn read_only_forge_queries() {
                 r#"#!/bin/sh
 printf '%s\n' "${0##*/}" "$@" > invocation
 if test -f fail; then echo 'private-token' >&2; exit 1; fi
+case "$*" in
+    *'commits?per_page=100&page=2') exec cat response-page-2.json ;;
+esac
 cat response.json
 "#,
             )
@@ -78,7 +81,7 @@ cat response.json
     assert_eq!(rows[0].state, State::Merged);
     assert_eq!(rows[0].title, "Title line ");
     assert_eq!(rows[0].author, "alex ");
-    assert_eq!(rows[0].description, "one\ntwo  ");
+    assert_eq!(rows[0].description, "one\ntwo\t ");
     assert_eq!(rows[0].source, branch);
     assert_eq!(rows[0].target, "main");
     let mut closed = pull.clone();
@@ -93,6 +96,21 @@ cat response.json
         "gh\napi\n--hostname\ngithub.com\n--method\nGET\nrepos/org/repo/pulls/8\n"
     );
     assert!(get(&repo, "origin", &hosts, 7).is_err());
+
+    let page: Vec<_> = (0..100)
+        .map(|n| json!({"sha": format!("{n:040x}"), "commit": {"message": "Subject\n\n**Body**"}}))
+        .collect();
+    fs::write("response.json", json!(page).to_string()).unwrap();
+    let last = json!({"sha": "f".repeat(40), "commit": {"message": "Final\r\nmessage\u{1b}"}});
+    fs::write("response-page-2.json", json!([last]).to_string()).unwrap();
+    let preview = commits(&repo, "origin", &hosts, 8).unwrap();
+    assert!(!preview.limited);
+    assert_eq!(preview.entries.len(), 101);
+    assert_eq!(preview.entries[0].message, "Subject\n\n**Body**");
+    assert_eq!(preview.entries[100].message, "Final\nmessage ");
+    assert!(fs::read_to_string("invocation")
+        .unwrap()
+        .ends_with("repos/org/repo/pulls/8/commits?per_page=100&page=2\n"));
 
     let mr = json!({
         "id": 342, "iid": 9, "title": "Draft: resolve", "state": "opened", "author": {"username":"lee"},
@@ -126,6 +144,20 @@ cat response.json
     assert_eq!(fs::read_to_string("invocation").unwrap(),
         "glab\napi\n--hostname\ncode.example.com\n--method\nGET\nprojects/group%2Fsub%2Frepo/merge_requests/9\n");
 
+    let commit = json!({"id": "a".repeat(40), "message": "Subject\n\n- [x] Checked"});
+    fs::write("response.json", json!([commit]).to_string()).unwrap();
+    let preview = commits(&repo, "work", &hosts, 9).unwrap();
+    assert_eq!(preview.entries[0].sha, "a".repeat(40));
+    assert_eq!(preview.entries[0].message, "Subject\n\n- [x] Checked");
+    assert_eq!(fs::read_to_string("invocation").unwrap(),
+        "glab\napi\n--hostname\ncode.example.com\n--method\nGET\nprojects/group%2Fsub%2Frepo/merge_requests/9/commits?per_page=100&page=1\n");
+    fs::write(
+        "response.json",
+        json!([{"id": "invalid", "message": "Message"}]).to_string(),
+    )
+    .unwrap();
+    assert!(commits(&repo, "work", &hosts, 9).is_err());
+
     fs::write("response.json", json!(vec![pull.clone(); 31]).to_string()).unwrap();
     assert_eq!(list(&repo, "origin", &hosts, None, None).unwrap().len(), 30);
     let mut invalid = pull;
@@ -142,6 +174,7 @@ cat response.json
     }
     fs::remove_file("invocation").unwrap();
     assert!(get(&repo, "origin", &hosts, 0).is_err());
+    assert!(commits(&repo, "origin", &hosts, 0).is_err());
     assert!(list(&repo, "origin", &hosts, Some("a..b"), None).is_err());
     assert!(list(&repo, "work", &HashMap::new(), None, None)
         .unwrap_err()

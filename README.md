@@ -7,7 +7,7 @@ A Git sidebar for [Herdr](https://herdr.dev), with searchable branches, commit h
 - **Branch comparison:** defaults to the current local branch. Search local and already fetched remote branches by name to choose another comparison. The panel never fetches automatically.
 - **Working-tree changes:** browse unstaged, staged and untracked files. The selected file's diff appears directly below the file lists.
 - **Review changes:** open a file browser beside a syntax-highlighted diff, switch between unified and side-by-side, and navigate files without closing the popup.
-- **Browse MRs and PRs:** see requests for the checked-out branch, browse recent repository requests and open details by number.
+- **Browse MRs and PRs:** find requests with fuzzy search and preview descriptions and commit messages as Markdown.
 - **Send a diff location to an agent:** select diff lines and press `p` to choose an available agent in any Space on the current Herdr server.
 - **Committed changes:** see file statistics between the selected comparison branch and the current branch.
 - **Commit history:** browse a colored branch/merge graph. Expand multiple commits independently to inspect their file statistics and diffs. History starts collapsed to leave more room for working-tree changes.
@@ -39,7 +39,9 @@ The panel combines branch selection, working-tree changes, commit controls, inli
 | Switch between Commit and MRs | Click the page tabs or press `1` / `2` outside text inputs; `m` toggles pages |
 | Filter MRs by target branch | `t` to choose, `x` to clear |
 | Review the selected MR / PR diff | `Shift+D` from the list or request details |
-| Go to an MR / PR by number | `g` in the manager, type its number, then `Enter` |
+| Go to an MR / PR | `g` searches by number, title, author or branch |
+| Search MR / PR descriptions | `/` searches titles and descriptions |
+| Preview MR / PR commit messages | `Tab` in request details, or click **Commits** |
 | Switch between unified and side-by-side in the focused diff | `s` |
 | Select diff lines / choose an agent target | `v`, then arrows / `p` |
 | Commit | `Ctrl+S` |
@@ -172,12 +174,19 @@ apply the target filter before the 30-result limit. It works in either scope
 and does not change the Git comparison or push destination.
 
 - `j` / `k` or arrows move; `Enter` or a click opens the selected request.
-- `g` opens **Go to MR number**. Type a positive project number or paste `!42`
-  or `#42`, then press `Enter`. This also works outside the latest 30.
-- Details include status, author, source and target, URL and description.
-  Scroll with `j` / `k`, page keys or the mouse wheel. `Esc` returns one level.
+- `g` opens **Go to MR / PR**. Fuzzy search by number, title, author or branch.
+  Enter a positive number such as `42`, `!42` or `#42` to open that request even
+  if it is outside the loaded lists.
+- `/` searches the titles and descriptions of loaded requests from Recent,
+  Branch and the current target filter. In both pickers, the match count updates
+  above the bottom prompt. Choose a result with the arrows and press `Enter`,
+  or click a result to open it.
+- **Description** shows request metadata and the Markdown description. Press
+  `Tab` or click **Commits** to load and preview commit messages as Markdown.
+  Commit previews display up to 250 commits or 1 MiB of messages. Scroll with
+  `j` / `k`, page keys or the mouse wheel. `Esc` returns one level.
 - `r` in a list refreshes both the list and the branch summary, even with a
-  target filter. In details it refreshes only that request. `Ctrl+R` on the
+  target filter. In details it refreshes the active preview. `Ctrl+R` on the
   Commit page refreshes the branch summary.
 
 Opening MRs checks the branch summary again if it failed or is at least a

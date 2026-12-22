@@ -65,6 +65,76 @@ pub fn get(
     Ok(request)
 }
 
+#[derive(Debug)]
+pub struct RequestCommit {
+    pub sha: String,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub struct RequestCommits {
+    pub entries: Vec<RequestCommit>,
+    pub limited: bool,
+}
+
+pub fn commits(
+    repo: &Repo,
+    remote: &str,
+    hosts: &HashMap<String, String>,
+    number: u64,
+) -> Result<RequestCommits> {
+    // GitHub's pull request commits endpoint caps its output at 250 commits.
+    const MAX_COMMITS: usize = 250;
+    const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+    const PER_PAGE: usize = 100;
+
+    ensure!(number > 0, "Request number must be positive");
+    let forge = Forge::resolve(repo, remote, hosts)?;
+    let endpoint = forge.endpoint();
+    let mut preview = RequestCommits {
+        entries: Vec::new(),
+        limited: false,
+    };
+    let mut bytes = 0;
+    for page in 1..=MAX_COMMITS.div_ceil(PER_PAGE) {
+        let data = forge.query(
+            repo,
+            &format!("{endpoint}/{number}/commits?per_page={PER_PAGE}&page={page}"),
+        )?;
+        let rows = data.as_array().context("Expected a list of commits")?;
+        for row in rows {
+            let (id, message) = match forge.provider {
+                Provider::GitHub => (&row["sha"], &row["commit"]["message"]),
+                Provider::GitLab => (&row["id"], &row["message"]),
+            };
+            let sha = id
+                .as_str()
+                .filter(|id| {
+                    matches!(id.len(), 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+                .context("Invalid commit ID")?;
+            let message = message.as_str().context("Missing commit message")?;
+            bytes += message.len();
+            if bytes > MAX_MESSAGE_BYTES {
+                preview.limited = true;
+                return Ok(preview);
+            }
+            preview.entries.push(RequestCommit {
+                sha: sha.into(),
+                message: markdown_source(message),
+            });
+            if preview.entries.len() == MAX_COMMITS {
+                preview.limited = true;
+                return Ok(preview);
+            }
+        }
+        if rows.len() < PER_PAGE {
+            break;
+        }
+    }
+    Ok(preview)
+}
+
 const LIMIT: usize = 30;
 
 enum Provider {
@@ -378,9 +448,14 @@ fn description(value: &Value) -> Result<String> {
     if value.is_null() {
         return Ok(String::new());
     }
-    Ok(value
+    value
         .as_str()
-        .context("Invalid request description")?
+        .map(markdown_source)
+        .context("Invalid request description")
+}
+
+fn markdown_source(value: &str) -> String {
+    value
         .replace("\r\n", "\n")
-        .replace(|c: char| c != '\n' && c.is_control(), " "))
+        .replace(|c: char| !matches!(c, '\n' | '\t') && c.is_control(), " ")
 }
