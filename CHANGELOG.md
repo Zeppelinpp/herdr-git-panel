@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0] - 2026-12-24
+
+### Added
+
+- Open an MR or PR to preview its description as Markdown. Switch to **Commits** to preview the commit messages.
+- Use `g` for fuzzy search by request number, title, author or branch. An exact number can still open a request outside the loaded lists. Use `/` to search loaded titles and descriptions, with matching excerpts and a live match count.
+- Select code in a local diff and press `c` to write a comment. Use `Shift+Enter` for a new line, then `Enter` to choose an agent. The paste includes the file and line reference followed by the comment. `Esc` from the picker returns to the draft.
+
+### Changed
+
+- The agent picker lists all reported agents across Spaces, shows status with a glyph and text, and keeps linked worktrees grouped under their primary Space. It checks the target and its input before pasting.
+- Use Herdr’s paste handling to deliver the reference and any comment without sending a submit key.
+
 ## [0.8.1] - 2026-12-17
 
 ### Added
