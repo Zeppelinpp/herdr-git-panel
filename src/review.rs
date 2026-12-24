@@ -1,14 +1,17 @@
-//! Target selection and asynchronous delivery of one immutable diff selection.
+//! Compose and deliver a message about one immutable diff selection.
+mod comments;
+pub(crate) use comments::{CommentAction, Comments};
+
 use crate::{
     graph::truncate,
-    host::{self, AgentPane, SelectionDelivery},
-    theme::NAVIGATION,
+    host::{self, AgentInput, AgentPane, SelectionDelivery},
+    theme::{shortcut_hint, NAVIGATION},
 };
 use anyhow::Result;
-use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Color, Style, Stylize},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
@@ -18,6 +21,11 @@ use std::{
     thread,
 };
 use unicode_width::UnicodeWidthStr;
+
+const ACCENT: Style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
+const MUTED: Style = Style::new().fg(Color::Gray);
+const GUIDE: Style = Style::new().fg(Color::DarkGray);
+const WARNING: Style = Style::new().fg(Color::Yellow);
 
 /// Keep selection in agent indices. Only the view knows about heading rows.
 #[derive(Default)]
@@ -30,10 +38,18 @@ impl TargetRows {
     fn build(targets: &[AgentPane], width: usize) -> Self {
         let mut rows = Self::default();
         for root in targets.chunk_by(|a, b| a.group.root_id == b.group.root_id) {
-            rows.items.push(ListItem::new(Span::styled(
-                root[0].group.root_label.clone(),
-                Style::new().fg(Color::Magenta).bold(),
-            )));
+            let group = &root[0].group;
+            let mut metadata = vec![Span::styled(agent_count(root.len()), MUTED)];
+            if group.root_current {
+                metadata.extend([Span::raw("  "), Span::styled("Current", ACCENT)]);
+            }
+            rows.items.push(annotated_row(
+                vec![],
+                &group.root_label,
+                Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+                metadata,
+                width,
+            ));
             let mut spaces = root
                 .chunk_by(|a, b| a.workspace_id == b.workspace_id)
                 .peekable();
@@ -41,10 +57,17 @@ impl TargetRows {
                 let last_space = spaces.peek().is_none();
                 let indent = if let Some(label) = &space[0].group.worktree {
                     let branch = if last_space { "└─ " } else { "├─ " };
-                    rows.items.push(ListItem::new(Span::styled(
-                        format!("{branch}{label}"),
-                        Style::new().fg(Color::Cyan).bold(),
-                    )));
+                    let current = space[0]
+                        .group
+                        .current
+                        .then(|| Span::styled("Current", ACCENT));
+                    rows.items.push(annotated_row(
+                        vec![Span::styled(branch, GUIDE)],
+                        label,
+                        Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        current.into_iter().collect(),
+                        width,
+                    ));
                     if last_space {
                         "   "
                     } else {
@@ -56,24 +79,76 @@ impl TargetRows {
                 for (i, target) in space.iter().enumerate() {
                     let last = i + 1 == space.len() && (last_space || !indent.is_empty());
                     let branch = if last { "└─ " } else { "├─ " };
-                    let prefix = format!("{indent}{branch}");
-                    let detail = format!("  {} {}  {}", target.kind, target.status, target.pane_id)
-                        .replace(char::is_control, " ");
-                    let title = truncate(
-                        &target.name,
-                        width.saturating_sub(prefix.width() + detail.width()),
-                    );
+                    let (glyph, status, style) = agent_status(target);
                     rows.positions.push(rows.items.len());
-                    rows.items.push(ListItem::new(Line::from(vec![
-                        Span::styled(prefix, Style::new().fg(Color::DarkGray)),
-                        Span::raw(title),
-                        Span::styled(detail, Style::new().fg(Color::Gray)),
-                    ])));
+                    rows.items.push(annotated_row(
+                        vec![
+                            Span::styled(format!("{indent}{branch}"), GUIDE),
+                            Span::styled(format!("{glyph} "), style),
+                        ],
+                        &target.name,
+                        Style::default(),
+                        vec![
+                            Span::styled(target.kind.replace(char::is_control, " "), MUTED),
+                            Span::raw("  "),
+                            Span::styled(status, style),
+                        ],
+                        width,
+                    ));
                 }
             }
         }
         rows
     }
+}
+
+fn agent_count(count: usize) -> String {
+    let label = if count == 1 { "agent" } else { "agents" };
+    format!("{count} {label}")
+}
+
+fn agent_status(target: &AgentPane) -> (&'static str, &'static str, Style) {
+    if target.input == AgentInput::Starting {
+        return ("◌", "starting", ACCENT);
+    }
+    match target.status.as_str() {
+        "blocked" => ("◉", "blocked", Style::new().fg(Color::Red)),
+        "working" => ("◐", "working", WARNING),
+        "done" => ("●", "done", Style::new().fg(Color::Cyan)),
+        "idle" => ("✓", "idle", Style::new().fg(Color::Green)),
+        _ => ("○", "unknown", MUTED),
+    }
+}
+
+fn annotated_row(
+    mut leading: Vec<Span<'static>>,
+    title: &str,
+    style: Style,
+    mut metadata: Vec<Span<'static>>,
+    width: usize,
+) -> ListItem<'static> {
+    let available = width.saturating_sub(leading.iter().map(Span::width).sum());
+    let mut meta_width = metadata.iter().map(Span::width).sum::<usize>();
+    if available.saturating_sub(meta_width + 2) < 10 {
+        // Keep the final field (usually status) if the pane is narrow.
+        metadata = metadata.pop().into_iter().collect();
+        meta_width = metadata.iter().map(Span::width).sum();
+        if available.saturating_sub(meta_width + 2) < 10 {
+            metadata.clear();
+            meta_width = 0;
+        }
+    }
+    let title_width = available.saturating_sub(meta_width + if meta_width > 0 { 2 } else { 0 });
+    let title = truncate(title, title_width);
+    let title_used = title.width();
+    leading.push(Span::styled(title, style));
+    if meta_width > 0 {
+        leading.push(Span::raw(
+            " ".repeat(available.saturating_sub(title_used + meta_width)),
+        ));
+        leading.extend(metadata);
+    }
+    ListItem::new(Line::from(leading))
 }
 
 enum Update {
@@ -214,19 +289,23 @@ impl Delivery {
         match code {
             KeyCode::Esc | KeyCode::Char('q') => return true,
             KeyCode::Char('r') => self.discover(),
-            KeyCode::Down => {
-                self.selected = self
-                    .selected
-                    .saturating_add(1)
-                    .min(self.targets.len().saturating_sub(1))
-            }
-            KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down => self.navigate(1),
+            KeyCode::Up => self.navigate(-1),
+            KeyCode::PageDown => self.navigate(self.hits.len().max(1) as isize),
+            KeyCode::PageUp => self.navigate(-(self.hits.len().max(1) as isize)),
             KeyCode::Home => self.selected = 0,
             KeyCode::End => self.selected = self.targets.len().saturating_sub(1),
-            KeyCode::Enter => self.send(),
+            KeyCode::Enter if key.kind == KeyEventKind::Press => self.send(),
             _ => (),
         }
         false
+    }
+
+    fn navigate(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.targets.len().saturating_sub(1));
     }
 
     pub(crate) fn mouse(&mut self, mouse: MouseEvent) {
@@ -245,20 +324,15 @@ impl Delivery {
                     self.selected = *row;
                 }
             }
-            MouseEventKind::ScrollDown => {
-                self.selected = self
-                    .selected
-                    .saturating_add(1)
-                    .min(self.targets.len().saturating_sub(1))
-            }
-            MouseEventKind::ScrollUp => self.selected = self.selected.saturating_sub(1),
+            MouseEventKind::ScrollDown => self.navigate(1),
+            MouseEventKind::ScrollUp => self.navigate(-1),
             _ => (),
         }
     }
 
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect) {
         self.hide();
-        if area.height < 8 || area.width < 35 {
+        if area.height < 7 || area.width < 28 {
             frame.render_widget(Clear, area);
             frame.render_widget(
                 Paragraph::new("Enlarge diff area to choose an agent. Esc cancels.")
@@ -267,78 +341,113 @@ impl Delivery {
             );
             return;
         }
-        let width = area.width.min(90);
-        let tree = TargetRows::build(&self.targets, usize::from(width - 2));
-        let height = area.height.min((tree.items.len() + 5).clamp(7, 20) as u16);
-        let popup = Rect::new(
-            area.x + (area.width - width) / 2,
-            area.y + (area.height - height) / 2,
-            width,
-            height,
-        );
-        let block = Block::bordered()
-            .title("Paste diff location to agent")
-            .border_style(Style::new().fg(Color::Blue));
-        let inner = block.inner(popup);
-        frame.render_widget(Clear, popup);
-        frame.render_widget(block, popup);
-        let rows = Layout::vertical([
-            Constraint::Min(0),
-            Constraint::Length(2),
-            Constraint::Length(1),
-        ])
-        .split(inner);
-        if self.loading {
-            frame.render_widget(Paragraph::new("Loading available agents…"), rows[0]);
-        } else if self.targets.is_empty() {
-            frame.render_widget(
-                Paragraph::new("No available agent panes. Press r to refresh.")
-                    .wrap(Wrap { trim: false }),
-                rows[0],
-            );
-        } else {
-            self.can_send = !self.retry_required;
-            self.list.select(Some(tree.positions[self.selected]));
-            frame.render_stateful_widget(
-                List::new(tree.items)
-                    .scroll_padding(2)
-                    .highlight_style(NAVIGATION),
-                rows[0],
-                &mut self.list,
-            );
-            let offset = self.list.offset();
-            let visible = offset..offset + usize::from(rows[0].height);
-            for (index, position) in tree.positions.into_iter().enumerate() {
-                if visible.contains(&position) {
-                    let y = rows[0].y + (position - offset) as u16;
-                    self.hits
-                        .push((Rect::new(rows[0].x, y, rows[0].width, 1), index));
-                }
-            }
-        }
+        let width = area.width.min(94);
         let message = if self.sending {
             "Pasting selection…"
         } else {
             self.error.as_str()
         };
+        let notice_lines = message.width().div_ceil(usize::from(width - 2)).min(2);
+        // Reserve two cells for the selection marker, including on headings.
+        let tree = TargetRows::build(&self.targets, usize::from(width - 4));
+        let height = area
+            .height
+            .min((tree.items.len() + 4 + notice_lines).clamp(7, 20) as u16);
+        let popup = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.bottom() - height,
+            width,
+            height,
+        );
+        let block = Block::bordered()
+            .title("Send diff location")
+            .border_style(ACCENT);
+        let inner = block.inner(popup);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(block, popup);
+        let [list, context, notice, footer] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(notice_lines as u16),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
+        let target = self.targets.get(self.selected).filter(|_| !self.loading);
+        if self.loading {
+            frame.render_widget(Line::styled("Loading agents…", MUTED), list);
+        } else if let Some(target) = target {
+            self.list.select(Some(tree.positions[self.selected]));
+            frame.render_stateful_widget(
+                List::new(tree.items)
+                    .scroll_padding(1)
+                    .highlight_symbol("▌ ")
+                    .highlight_style(NAVIGATION),
+                list,
+                &mut self.list,
+            );
+            let offset = self.list.offset();
+            let visible = offset..offset + usize::from(list.height);
+            for (index, position) in tree.positions.into_iter().enumerate() {
+                if visible.contains(&position) {
+                    let y = list.y + (position - offset) as u16;
+                    self.hits.push((Rect::new(list.x, y, list.width, 1), index));
+                }
+            }
+            let mut location = Line::styled(target.group.root_label.as_str(), MUTED);
+            if let Some(worktree) = &target.group.worktree {
+                location.push_span(Span::styled(" › ", GUIDE));
+                location.push_span(Span::styled(worktree.as_str(), MUTED));
+            }
+            if target.input == AgentInput::Unavailable {
+                // Put the input warning first so it remains visible in splits.
+                location
+                    .spans
+                    .insert(0, Span::styled("Input not ready  ", WARNING));
+            }
+            frame.render_widget(location, context);
+            self.can_send = !self.retry_required && !self.sending;
+        } else if self.error.is_empty() {
+            frame.render_widget(
+                Line::styled("No agent panes. Press r to refresh.", MUTED),
+                list,
+            );
+        }
         frame.render_widget(
             Paragraph::new(message)
                 .wrap(Wrap { trim: false })
-                .style(Style::new().fg(Color::Yellow)),
-            rows[1],
+                .style(WARNING),
+            notice,
         );
-        let hint = if self.retry_required {
-            "Inspect target input · r reload before retry · Esc cancel"
+        let count = if target.is_some() {
+            format!(" {}/{}", self.selected + 1, agent_count(self.targets.len()))
         } else {
-            "[Send]  Enter paste · r refresh · Esc cancel"
+            String::new()
+        };
+        let [action, hints, count_area] = Layout::horizontal([
+            Constraint::Length(7),
+            Constraint::Min(0),
+            Constraint::Length(count.width() as u16),
+        ])
+        .areas(footer);
+        frame.render_widget(
+            Line::styled("[Send]", if self.can_send { ACCENT } else { MUTED }),
+            action,
+        );
+        if self.can_send {
+            self.send_hit = Rect::new(action.x, action.y, 6, action.height);
+        }
+        let shortcuts: &[&str] = match (self.can_send, hints.width) {
+            (true, 32..) => &["Enter paste", "r refresh", "Esc back"],
+            (true, 13..) => &["Enter", "r", "Esc"],
+            (true, 9..) => &["↵", "r", "Esc"],
+            (false, 19..) => &["r refresh", "Esc back"],
+            _ => &["r", "Esc"],
         };
         frame.render_widget(
-            Paragraph::new(hint).style(Style::new().fg(Color::Blue)),
-            rows[2],
+            Line::styled(shortcut_hint(shortcuts, hints.width), MUTED),
+            hints,
         );
-        if self.can_send && !self.sending && !self.loading && !self.targets.is_empty() {
-            self.send_hit = Rect::new(rows[2].x, rows[2].y, rows[2].width.min(6), rows[2].height);
-        }
+        frame.render_widget(Line::styled(count, ACCENT), count_area);
     }
 }
 
@@ -361,11 +470,12 @@ mod tests {
                     group: host::AgentGroup {
                         root_id: "w1".into(),
                         root_label: "Project".into(),
+                        root_current: true,
                         worktree: None,
                         current: true,
                     },
-                    terminal_id: format!("term{i}"),
-                    revision: 1,
+                    input: AgentInput::Interactive,
+                    identity: None,
                 })
                 .collect(),
             selected: 0,
@@ -410,6 +520,7 @@ mod tests {
         picker.targets[2].workspace_id = "other".into();
         picker.targets[2].group.root_id = "other".into();
         picker.targets[2].group.root_label = "Other".into();
+        picker.targets[2].group.root_current = false;
         let mut terminal = Terminal::new(TestBackend::new(50, 11)).unwrap();
         terminal.draw(|f| picker.render(f, f.area())).unwrap();
         let screen: String = terminal
@@ -421,11 +532,13 @@ mod tests {
             .collect();
         for line in [
             "Project",
-            "├─ Agent 1",
+            "├─ ✓ Agent 1",
             "└─ Patch  fix",
-            "   └─ Agent 2",
+            "   └─ ✓ Agent 2",
             "Other",
-            "└─ Agent 3",
+            "└─ ✓ Agent 3",
+            "2 agents  Current",
+            "1/3 agents",
         ] {
             assert!(screen.contains(line), "missing {line} in {screen}");
         }
@@ -445,11 +558,48 @@ mod tests {
             row,
             modifiers: crossterm::event::KeyModifiers::NONE,
         };
-        picker.mouse(click(2)); // Other Space heading
+        let linked = picker.hits[0].0.y;
+        let other = picker.hits[1].0.y;
+        picker.mouse(click(other - 1)); // Other Space heading
         assert_eq!(picker.selected, 2);
-        picker.mouse(click(1)); // Agent in the linked worktree
+        picker.mouse(click(linked));
         assert_eq!(picker.selected, 1);
         assert!(picker.receiver.is_none());
+    }
+
+    #[test]
+    fn narrow_picker_preserves_agent_titles_status_glyphs_and_position() {
+        let mut picker = picker();
+        picker.targets[0].name = "Refresh the request pipeline and its description".into();
+        picker.targets[0].status = "working".into();
+        picker.targets[1].status = "blocked".into();
+        picker.targets[2].input = AgentInput::Starting;
+        let mut terminal = Terminal::new(TestBackend::new(28, 9)).unwrap();
+        let mut draw = |picker: &mut Delivery| -> String {
+            terminal.draw(|f| picker.render(f, f.area())).unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+        let screen = draw(&mut picker);
+        for visible in [
+            "▌ ├─ ◐ Refresh",
+            "◉ Agent 2",
+            "◌ Agent 3",
+            "Esc ",
+            "1/3 agents",
+        ] {
+            assert!(screen.contains(visible), "missing {visible} in {screen}");
+        }
+        assert!(!screen.contains("Esc1/3 agents"));
+        assert!(!screen.contains("w1:p1"));
+        picker.key(KeyCode::Down.into());
+        assert!(draw(&mut picker).contains("2/3 agents"));
+        assert!(picker.can_send);
     }
 
     #[test]

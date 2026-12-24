@@ -123,8 +123,8 @@ pub fn rpc(method: &str, params: Value) -> Result<Value> {
 mod agent_tree;
 pub(crate) use agent_tree::AgentGroup;
 
-/// A ready agent on the caller's Herdr server. Pane identity is rechecked before
-/// delivery because a terminal may have closed or changed occupants meanwhile.
+/// An agent reported by the caller's Herdr server. Listing requires only its
+/// location; the pane and its input are checked again before delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentPane {
     pub pane_id: String,
@@ -134,8 +134,21 @@ pub struct AgentPane {
     pub workspace_id: String,
     pub tab_id: String,
     pub(crate) group: AgentGroup,
-    pub(crate) terminal_id: String,
-    pub(crate) revision: u64,
+    pub(crate) input: AgentInput,
+    pub(crate) identity: Option<AgentIdentity>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentInput {
+    Starting,
+    Unavailable,
+    Interactive,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentIdentity {
+    terminal_id: String,
+    revision: u64,
 }
 
 fn agent_context() -> Result<(String, Option<String>)> {
@@ -159,16 +172,18 @@ fn agent_context() -> Result<(String, Option<String>)> {
     Ok((workspace, pane))
 }
 
-fn ready_agent(value: &Value) -> Option<AgentPane> {
+fn agent_pane(value: &Value) -> Option<AgentPane> {
     let kind = value.get("agent")?.as_str()?.trim();
-    let status = value.get("agent_status")?.as_str()?;
-    if kind.is_empty()
-        || !matches!(status, "idle" | "done")
-        || value.get("launch_pending").and_then(Value::as_bool) == Some(true)
-        || value.get("interactive_ready").and_then(Value::as_bool) == Some(false)
-    {
+    if kind.is_empty() {
         return None;
     }
+    let input = if value["launch_pending"] == true {
+        AgentInput::Starting
+    } else if value["interactive_ready"] == false {
+        AgentInput::Unavailable
+    } else {
+        AgentInput::Interactive
+    };
     let string = |key| {
         value
             .get(key)?
@@ -180,12 +195,17 @@ fn ready_agent(value: &Value) -> Option<AgentPane> {
         pane_id: string("pane_id")?,
         name: display_text(kind),
         kind: kind.to_string(),
-        status: status.to_string(),
+        status: value["agent_status"].as_str().unwrap_or("unknown").into(),
         workspace_id: string("workspace_id")?,
         tab_id: string("tab_id")?,
         group: AgentGroup::default(),
-        terminal_id: string("terminal_id")?,
-        revision: value.get("revision")?.as_u64()?,
+        input,
+        identity: string("terminal_id").zip(value["revision"].as_u64()).map(
+            |(terminal_id, revision)| AgentIdentity {
+                terminal_id,
+                revision,
+            },
+        ),
     })
 }
 
@@ -270,10 +290,7 @@ pub fn available_agents() -> Result<Vec<AgentPane>> {
     let (workspace, own_pane) = agent_context()?;
     let result = rpc("session.snapshot", json!({}))?;
     let mut targets = agent_tree::targets(&result["snapshot"], &workspace)?;
-    targets.retain(|target| {
-        own_pane.as_deref() != Some(target.pane_id.as_str())
-            && foreground_agent(target).unwrap_or(false)
-    });
+    targets.retain(|target| own_pane.as_deref() != Some(target.pane_id.as_str()));
     Ok(targets)
 }
 
@@ -283,42 +300,53 @@ pub enum SelectionDelivery {
     FocusFailed(anyhow::Error),
 }
 
+pub(crate) const DELIVERY_LIMIT: usize = 128 * 1024;
+
+pub(crate) fn has_input_controls(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
 /// Paste into a revalidated agent's draft, then focus the pane for editing.
 pub fn send_selection(target: &AgentPane, text: &str) -> Result<SelectionDelivery> {
     let (_, own_pane) = agent_context()?;
-    if text.len() > 128 * 1024 {
-        bail!("Selection exceeds the 128 KiB delivery limit; select fewer lines");
+    if text.len() > DELIVERY_LIMIT {
+        bail!("Message exceeds the 128 KiB delivery limit; shorten it and try again");
     }
-    if text.trim().is_empty()
-        || text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
-    {
+    if text.trim().is_empty() || has_input_controls(text) {
         bail!("Selection is empty or contains unsupported control characters");
     }
     if own_pane.as_deref() == Some(target.pane_id.as_str()) {
         bail!("The target is the current pane");
     }
+    let identity = target
+        .identity
+        .as_ref()
+        .context("The selected pane has no terminal identity; refresh the list")?;
     let result = rpc("agent.get", json!({"target": target.pane_id}))
         .context("The selected agent is no longer available; reopen the target list")?;
     let current = result
         .get("agent")
-        .and_then(ready_agent)
-        .context("The selected agent is no longer ready; reopen the target list")?;
+        .and_then(agent_pane)
+        .context("The selected agent is no longer available; reopen the target list")?;
     if current.pane_id != target.pane_id
         || current.workspace_id != target.workspace_id
-        || current.terminal_id != target.terminal_id
-        || current.revision != target.revision
+        || current.identity.as_ref() != Some(identity)
         || current.kind != target.kind
     {
         bail!("The selected pane changed occupants; reopen the target list");
     }
+    if current.input != AgentInput::Interactive {
+        bail!("The agent's input is not ready; refresh the list and try again");
+    }
     if !foreground_agent(&current)? {
         bail!("The agent is not in the foreground; reopen the target list when it is ready");
     }
+    // Unlike send_text, send_input uses Herdr's bracketed paste handling.
+    // Leave keys empty: confirming the target never sends a submit keystroke.
     rpc(
-        "pane.send_text",
-        json!({"pane_id": target.pane_id, "text": text}),
+        "pane.send_input",
+        json!({"pane_id": target.pane_id, "text": text, "keys": []}),
     )
     .context(
         "Delivery failed and may have reached the target; inspect its input before retrying",

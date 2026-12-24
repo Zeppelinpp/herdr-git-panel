@@ -1,5 +1,5 @@
 //! Resolve the switcher's Space → linked worktree → agent order from one snapshot.
-use super::{display_text, ready_agent, AgentPane};
+use super::{agent_pane, display_text, AgentPane};
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -8,6 +8,7 @@ use std::collections::HashMap;
 pub(crate) struct AgentGroup {
     pub root_id: String,
     pub root_label: String,
+    pub root_current: bool,
     pub worktree: Option<String>,
     pub current: bool,
 }
@@ -63,7 +64,7 @@ pub(super) fn targets(snapshot: &Value, current: &str) -> Result<Vec<AgentPane>>
     let tabs = index("tabs", "tab_id");
     let panes = index("panes", "pane_id");
     let mut primaries = HashMap::new();
-    // Match by repository identity, even if the primary has no ready agents.
+    // Match by repository identity, even if the primary has no agents.
     for space in snapshot["workspaces"].as_array().into_iter().flatten() {
         let tree = &space["worktree"];
         if tree["is_linked_worktree"] == false {
@@ -77,7 +78,7 @@ pub(super) fn targets(snapshot: &Value, current: &str) -> Result<Vec<AgentPane>>
     let mut entries = Vec::new();
     let missing = (usize::MAX, &Value::Null);
     for agent in agents {
-        let Some(mut target) = ready_agent(agent) else {
+        let Some(mut target) = agent_pane(agent) else {
             continue;
         };
         let id = target.workspace_id.as_str();
@@ -94,6 +95,7 @@ pub(super) fn targets(snapshot: &Value, current: &str) -> Result<Vec<AgentPane>>
         target.group = AgentGroup {
             root_id: root_id.into(),
             root_label: heading(root, root_id),
+            root_current: root_id == current,
             worktree: (id != root_id).then(|| heading(space, id)),
             current: id == current,
         };

@@ -311,6 +311,12 @@ impl Preview {
         )
     }
 
+    pub(crate) fn paste(&mut self, value: &str) {
+        if let Some(viewer) = &mut self.viewer {
+            viewer.paste(value);
+        }
+    }
+
     pub(crate) fn captures_input(&self) -> bool {
         self.viewer.as_ref().is_some_and(Viewer::captures_input)
     }
@@ -352,12 +358,12 @@ impl Preview {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if area.height < MIN_HEIGHT {
-            let choosing = self.viewer.as_ref().is_some_and(Viewer::captures_input);
+            let review = self.captures_input();
             if let Some(viewer) = &mut self.viewer {
                 viewer.hide_review();
             }
-            let message = if choosing {
-                "Enlarge panel to choose an agent · Esc cancel".to_string()
+            let message = if review {
+                "Enlarge panel to continue review · Esc back".to_string()
             } else if popup {
                 format!("{} popup · Enlarge panel to read diff", popup_keys[0])
             } else {

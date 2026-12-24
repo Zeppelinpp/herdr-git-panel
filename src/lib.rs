@@ -1,5 +1,6 @@
 mod diff;
 mod diff_view;
+mod editor;
 mod follow;
 pub mod forge;
 pub mod git;

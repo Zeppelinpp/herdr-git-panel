@@ -4,13 +4,14 @@ mod requests;
 pub use crate::keys::key_matches;
 
 use crate::{
+    editor::{paint_input, text, textarea},
     git::{ChangeKind, DiscardPlan, FileStat, Mr, Repo, Snapshot},
     history::{Action as HistoryAction, History, Identity as GraphSelection, RowHit},
     host::{self, Config, DiffPopup},
     preview::browser::Browser,
     preview::{Preview, Request as PreviewRequest, ReviewFile, MIN_HEIGHT as MIN_PREVIEW_HEIGHT},
     text_selection::{self, MouseAction, TextSelection},
-    theme::{shortcut_hint, Theme, INPUT_CURSOR, NAVIGATION},
+    theme::{shortcut_hint, Theme, NAVIGATION},
     watch::{Changes, RepoWatch},
 };
 use anyhow::{bail, Result};
@@ -26,11 +27,10 @@ use crossterm::{
 };
 use ratatui::{
     backend::Backend,
-    buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Widget, Wrap},
+    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
     DefaultTerminal, Frame, Terminal,
 };
 use std::{
@@ -262,19 +262,6 @@ pub struct Panel {
     dirty: bool,
     text_selection: TextSelection,
 }
-fn textarea(value: &str) -> TextArea<'static> {
-    let mut area = TextArea::from(value.lines().map(str::to_string).collect::<Vec<_>>());
-    area.set_style(NORMAL);
-    area.set_cursor_line_style(NORMAL);
-    area.set_selection_style(SELECTED);
-    area.set_placeholder_style(DIM);
-    area.move_cursor(tui_textarea::CursorMove::Bottom);
-    area.move_cursor(tui_textarea::CursorMove::End);
-    area
-}
-fn text(area: &TextArea<'_>) -> String {
-    area.lines().join("\n")
-}
 fn visible(value: &str) -> String {
     value
         .chars()
@@ -294,74 +281,6 @@ fn trim_output(value: &str) -> String {
         .take(3)
         .collect::<Vec<_>>()
         .join(" · ")
-}
-fn paint_input(frame: &mut Frame, area: Rect, input: &mut TextArea<'_>, title: &str, active: bool) {
-    let block = Block::bordered()
-        .title(title.to_string())
-        .border_style(if active {
-            BOLD
-        } else {
-            NORMAL.fg(Color::DarkGray)
-        });
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    render_input(frame, inner, input, active);
-}
-
-fn render_input(frame: &mut Frame, inner: Rect, input: &mut TextArea<'_>, active: bool) {
-    if inner.is_empty() {
-        return;
-    }
-    input.remove_block();
-    input.set_cursor_style(if active { INPUT_CURSOR } else { NORMAL });
-
-    // tui-textarea 0.7 scrolls by character count, while ratatui scrolls by
-    // terminal columns. Render a wide viewport first so the editor retains its
-    // cursor, selection and vertical scrolling, then crop by display width.
-    let (row, col) = input.cursor();
-    let line = &input.lines()[row];
-    let mut prefix = String::new();
-    let mut columns = 0;
-    for ch in line.chars().take(col) {
-        if ch == '\t' {
-            let tab = usize::from(input.tab_length());
-            let spaces = if tab == 0 { 0 } else { tab - columns % tab };
-            prefix.extend(std::iter::repeat_n(' ', spaces));
-            columns += spaces;
-        } else {
-            prefix.push(ch);
-            columns += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        }
-    }
-    let cursor_col = unicode_width::UnicodeWidthStr::width(prefix.as_str());
-    let cursor_width = line
-        .chars()
-        .nth(col)
-        .and_then(unicode_width::UnicodeWidthChar::width)
-        .unwrap_or(1)
-        .max(1);
-    let left = (cursor_col + cursor_width).saturating_sub(usize::from(inner.width));
-    let width = (left + usize::from(inner.width)).max(col + 1);
-    let viewport = Rect::new(0, 0, u16::try_from(width).unwrap_or(u16::MAX), inner.height);
-    let mut buffer = Buffer::empty(viewport);
-    (&*input).render(viewport, &mut buffer);
-    for y in 0..inner.height {
-        for x in 0..inner.width {
-            let source_x = left + usize::from(x);
-            let target = &mut frame.buffer_mut()[(inner.x + x, inner.y + y)];
-            if source_x < usize::from(viewport.width) {
-                let cell = &buffer[(source_x as u16, y)];
-                // A wide character at the right edge must not cover the border.
-                if unicode_width::UnicodeWidthStr::width(cell.symbol())
-                    <= usize::from(inner.width - x)
-                {
-                    *target = cell.clone();
-                    continue;
-                }
-            }
-            target.reset();
-        }
-    }
 }
 fn footer(frame: &mut Frame, area: Rect, text: &str) {
     frame.render_widget(Paragraph::new(text.to_string()).style(DIM), area);
@@ -1731,6 +1650,8 @@ impl Panel {
                     if let Some(manager) = &mut self.requests {
                         manager.paste(&value);
                     }
+                } else if self.focus == Focus::Diff && self.preview.captures_input() {
+                    self.preview.paste(&value);
                 } else if !self.busy() || self.background_refresh {
                     match self.focus {
                         Focus::Title => {
@@ -4430,6 +4351,55 @@ mod tests {
         panel.key(KeyEvent::from(KeyCode::Esc)).unwrap();
         assert!(!panel.preview.review_active());
         assert_eq!(panel.focus, Focus::Diff);
+    }
+
+    #[test]
+    fn inline_comments_capture_multiline_input_and_survive_back_from_agent_picker() {
+        let (_root, mut panel) = inline_fixture();
+        let mut terminal = Terminal::new(TestBackend::new(100, 45)).unwrap();
+        wait_inline(&mut panel, &mut terminal, "FIRST_INLINE_CONTENT");
+        panel.focus = Focus::Diff;
+        for key in [']', 'v', 'c'] {
+            panel
+                .handle_event(Event::Key(KeyCode::Char(key).into()))
+                .unwrap();
+        }
+        assert!(panel.preview.captures_input());
+        panel
+            .handle_event(Event::Paste("First question".into()))
+            .unwrap();
+        panel
+            .handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT,
+            )))
+            .unwrap();
+        panel
+            .handle_event(Event::Key(KeyCode::Char('q').into()))
+            .unwrap();
+        panel
+            .handle_event(Event::Paste("uestion two".into()))
+            .unwrap();
+        panel.draw_pending(&mut terminal).unwrap();
+        let draft = inline_screen(&terminal);
+        for label in ["Comments", "a.txt:L1-L1", "First question", "question two"] {
+            assert!(draft.contains(label), "missing {label} in {draft}");
+        }
+        assert!(panel.dialog.is_none());
+        panel
+            .handle_event(Event::Key(KeyCode::Enter.into()))
+            .unwrap();
+        panel.draw_pending(&mut terminal).unwrap();
+        assert!(inline_screen(&terminal).contains("Send diff location"));
+        panel.handle_event(Event::Key(KeyCode::Esc.into())).unwrap();
+        panel.draw_pending(&mut terminal).unwrap();
+        assert!(inline_screen(&terminal).contains("question two"));
+        panel.handle_event(Event::Key(KeyCode::Esc.into())).unwrap();
+        assert!(!panel.preview.captures_input());
+        assert!(
+            panel.preview.review_active(),
+            "the original range stays selected"
+        );
     }
 
     #[test]

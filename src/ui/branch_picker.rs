@@ -1,5 +1,9 @@
-use super::{dialog_area, footer, move_list, paint_input, text, textarea, BOLD, DIM};
-use crate::{git::matching_branches, theme::NAVIGATION};
+use super::{dialog_area, footer, move_list, BOLD, DIM};
+use crate::{
+    editor::{paint_input, text, textarea},
+    git::matching_branches,
+    theme::NAVIGATION,
+};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},

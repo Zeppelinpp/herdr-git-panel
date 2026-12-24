@@ -1,5 +1,6 @@
 use super::{ACCENT, MUTED};
 use crate::{
+    editor::{render_input, textarea},
     forge::Request,
     theme::{shortcut_hint, NAVIGATION},
 };
@@ -45,7 +46,7 @@ pub(super) struct Picker {
 
 impl Picker {
     pub(super) fn new(mode: Mode) -> Self {
-        let mut input = super::super::textarea("");
+        let mut input = textarea("");
         input.set_placeholder_text(match mode {
             Mode::Jump => "Number, title, author or branch",
             Mode::Search => "Title or description",
@@ -277,7 +278,7 @@ impl Picker {
         let [prefix, input] =
             Layout::horizontal([Constraint::Length(2), Constraint::Min(0)]).areas(prompt);
         frame.render_widget(Line::styled("> ", ACCENT), prefix);
-        super::super::render_input(frame, input, &mut self.input, true);
+        render_input(frame, input, &mut self.input, true);
     }
 }
 

@@ -8,7 +8,7 @@ A Git sidebar for [Herdr](https://herdr.dev), with searchable branches, commit h
 - **Working-tree changes:** browse unstaged, staged and untracked files. The selected file's diff appears directly below the file lists.
 - **Review changes:** open a file browser beside a syntax-highlighted diff, switch between unified and side-by-side, and navigate files without closing the popup.
 - **Browse MRs and PRs:** find requests with fuzzy search and preview descriptions and commit messages as Markdown.
-- **Send a diff location to an agent:** select diff lines and press `p` to choose an available agent in any Space on the current Herdr server.
+- **Send a diff location to an agent:** select diff lines and press `p` to browse agents across all Spaces on the current Herdr server.
 - **Committed changes:** see file statistics between the selected comparison branch and the current branch.
 - **Commit history:** browse a colored branch/merge graph. Expand multiple commits independently to inspect their file statistics and diffs. History starts collapsed to leave more room for working-tree changes.
 - **Commit:** enter a title and multiline description. Stage all changes, or commit only files already staged.
@@ -44,6 +44,7 @@ The panel combines branch selection, working-tree changes, commit controls, inli
 | Preview MR / PR commit messages | `Tab` in request details, or click **Commits** |
 | Switch between unified and side-by-side in the focused diff | `s` |
 | Select diff lines / choose an agent target | `v`, then arrows / `p` |
+| Add a comment to a diff selection | `c`, `Shift+Enter` for a new line, then `Enter` to choose an agent |
 | Commit | `Ctrl+S` |
 | Push | `Ctrl+P`, configurable |
 | Refresh | `Ctrl+R` |
@@ -132,18 +133,26 @@ on release, and the mouse wheel still scrolls. The view stays fixed during a dra
 to the hosting terminal (also over SSH), so that terminal must allow clipboard writes.
 Selections above 192 KiB of UTF-8 text are rejected without changing the clipboard.
 
-In either diff view, press `v` and move with arrows or `j` / `k` to select source lines
-for an agent. Shift-click can also extend that range when the terminal forwards it.
-Press `p` to list ready, foreground agents (`idle` or `done`) across the current
-Herdr server. The picker follows Herdr's Space and tab order, nesting linked
-worktrees under their primary Space when it is open. It initially selects an
-agent in the current Space when available. Use the arrows or `j` / `k` to move
-between agents, skipping headings. Press `r` to refresh and keep the same pane
-selected if it is still available.
+In either local diff view, press `v` and move with arrows or `j` / `k` to select
+source lines for an agent. Shift-click can also extend the range when the terminal
+forwards it. Press `p` to send the reference alone, or `c` to open **Comments**
+for that range. The editor follows the cursor as you type, move or paste text.
+Use `Shift+Enter` or `Alt+Enter` for a new line and `Enter` to choose an agent.
+From the agent picker, `Esc` returns to the comment draft if you opened it with `c`.
 
-Press `Enter` or **Send** to paste the source location into the selected agent's
-input as `/absolute/path/to/file.rs:L12-L18`. On success, the diff popup
-closes if open and focus moves to the agent pane. The first and last selected
+The picker lists agents across the current Herdr server, including agents that
+are working, blocked or starting. The bottom picker shows each agent's status
+and follows Herdr's Space and tab order, nesting linked worktrees under their
+primary Space when it is open. It selects an agent in the current Space if
+there is one. Use arrows, `j` / `k` or page keys to move between agents. Press
+`r` to refresh and keep the same pane selected if it is still listed.
+
+Press `Enter` or **Send** in the picker to paste `/absolute/path/to/file.rs:L12-L18`
+followed by a blank line and your comment, if you wrote one. Before pasting, the
+panel verifies that the same agent still owns the foreground terminal and that
+its input is ready. The picker sends no submit key. Multi-line drafts rely on
+bracketed paste in the target terminal app. On success, the diff popup closes if
+open and focus moves to the agent pane. The first and last selected
 lines on the new side set the range. Deleted rows and fold markers are skipped
 when finding the endpoints. A selection needs at least one added or context line.
 Review or edit the location there and press Enter to submit. Escape first cancels

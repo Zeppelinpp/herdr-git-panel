@@ -1,7 +1,6 @@
 use herdr_git_panel::host::{available_agents, send_selection, SelectionDelivery};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixListener,
@@ -32,6 +31,10 @@ fn agents() -> Vec<Value> {
     not_ready["interactive_ready"] = json!(false);
     let mut launching = agent("w1:launching", "codex", "idle");
     launching["launch_pending"] = json!(true);
+    let mut unidentified = agent("w1:no-identity", "codex", "unknown");
+    let fields = unidentified.as_object_mut().unwrap();
+    fields.remove("terminal_id");
+    fields.remove("agent_status");
     vec![
         agent("w1:codex", "codex", "idle"),
         agent("w1:claude", "claude", "done"),
@@ -45,10 +48,11 @@ fn agents() -> Vec<Value> {
         other_workspace(),
         not_ready,
         launching,
+        unidentified,
     ]
 }
 
-fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>) -> Value {
+fn reply(mode: &str, request: &Value) -> Value {
     let method = request["method"].as_str().unwrap();
     let result = match method {
         "session.snapshot" => json!({"snapshot": {
@@ -62,11 +66,10 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
             if mode == "closed" {
                 return json!({"error":{"code":"pane_not_found","message":"Pane closed"}});
             }
-            let mut target = match request["params"]["target"].as_str().unwrap() {
-                "w1:codex" => agent("w1:codex", "codex", "idle"),
-                "w2:elsewhere" => other_workspace(),
-                unexpected => panic!("Unexpected target: {unexpected}"),
-            };
+            let mut target = agents()
+                .into_iter()
+                .find(|agent| agent["pane_id"] == request["params"]["target"])
+                .unwrap();
             match mode {
                 "moved" => target["workspace_id"] = json!("w3"),
                 "replaced" => {
@@ -75,20 +78,13 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
                 "revision" => {
                     target["revision"] = json!(4);
                 }
-                "blocked" => {
-                    target["agent_status"] = json!("blocked");
-                }
                 _ => (),
             }
             json!({"agent":target})
         }
         "pane.process_info" => {
             let pane = request["params"]["pane_id"].as_str().unwrap();
-            let reads = process_reads.entry(pane.to_string()).or_default();
-            *reads += 1;
-            let process = if matches!(pane, "w1:suspended" | "w1:plugin")
-                || (mode == "background" && pane == "w1:codex" && *reads > 1)
-            {
+            let process = if matches!(pane, "w1:suspended" | "w1:plugin") {
                 json!({"name":"zsh","argv0":"zsh","argv":["zsh","-c","echo codex"]})
             } else if pane == "w1:claude" {
                 json!({"name":"node","argv0":"node","argv":["node","/lib/node_modules/@anthropic-ai/claude-code/cli.js"]})
@@ -101,10 +97,10 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
             };
             json!({"process_info":{"foreground_processes":[process]}})
         }
-        "pane.send_text" if mode == "uncertain" => {
+        "pane.send_input" if mode == "uncertain" => {
             return json!({"error":{"code":"write_failed","message":"write failed"}});
         }
-        "pane.send_text" => json!({"type":"pane_text_sent"}),
+        "pane.send_input" => json!({"type":"ok"}),
         "pane.focus" if mode == "focus_failed" => {
             return json!({"error":{"code":"pane_not_found","message":"Pane closed"}});
         }
@@ -118,6 +114,7 @@ fn reply(mode: &str, request: &Value, process_reads: &mut HashMap<String, usize>
 fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
     for mode in [
         "success",
+        "comments",
         "cross_workspace",
         "popup",
         "moved",
@@ -126,8 +123,12 @@ fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
         "replaced",
         "revision",
         "closed",
+        "working",
         "blocked",
         "background",
+        "not_ready",
+        "launching",
+        "no_identity",
         "unsafe",
         "oversize",
         "uncertain",
@@ -145,7 +146,6 @@ fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
         let running = Arc::clone(&stop);
         let requests = Arc::clone(&recorded);
         let server = thread::spawn(move || {
-            let mut process_reads = HashMap::new();
             while !running.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut socket, _)) => {
@@ -159,7 +159,7 @@ fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
                             .unwrap();
                         let request: Value = serde_json::from_str(&line).unwrap();
                         requests.lock().unwrap().push(request.clone());
-                        writeln!(socket, "{}", reply(mode, &request, &mut process_reads)).unwrap();
+                        writeln!(socket, "{}", reply(mode, &request)).unwrap();
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(1))
@@ -200,7 +200,7 @@ fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
             .filter(|request| {
                 matches!(
                     request["method"].as_str(),
-                    Some("pane.send_text" | "pane.focus")
+                    Some("pane.send_input" | "pane.focus")
                 )
             })
             .map(|request| {
@@ -210,35 +210,62 @@ fn delivery_revalidates_pastes_once_and_focuses_only_after_paste_succeeds() {
                 )
             })
             .collect();
-        let pane = if matches!(mode, "cross_workspace" | "popup") {
-            "w2:elsewhere"
-        } else {
-            "w1:codex"
-        };
-        let paste = ("pane.send_text", json!({"pane_id":pane, "text": payload()}));
+        let pane = target_pane(mode);
+        let paste = (
+            "pane.send_input",
+            json!({"pane_id":pane, "text": payload(mode), "keys": []}),
+        );
         match mode {
-            "success" | "cross_workspace" | "popup" | "focus_failed" => assert_eq!(
-                writes,
-                [paste, ("pane.focus", json!({"pane_id":pane}))],
-                "{mode}"
-            ),
+            "success" | "comments" | "cross_workspace" | "popup" | "working" | "blocked"
+            | "focus_failed" => {
+                assert_eq!(
+                    writes,
+                    [paste, ("pane.focus", json!({"pane_id":pane}))],
+                    "{mode}"
+                )
+            }
             "uncertain" => assert_eq!(writes, [paste]),
             _ => assert!(writes.is_empty(), "{mode}: unexpected delivery or focus"),
         }
         assert!(!requests.iter().any(|request| matches!(
             request["method"].as_str(),
-            Some("pane.send_keys" | "agent.send_keys" | "agent.prompt" | "pane.send_input")
+            Some("pane.send_keys" | "agent.send_keys" | "agent.prompt" | "pane.send_text")
         )));
         if mode == "outside" {
             assert!(requests.is_empty());
+        } else {
+            assert_eq!(requests[0]["method"], "session.snapshot");
+            assert!(
+                requests
+                    .get(1)
+                    .is_none_or(|request| request["method"] == "agent.get"),
+                "{mode}: discovery must not probe foreground processes"
+            );
         }
         // The harness writes only its temporary socket and fixture directory.
         fs::remove_file(socket).unwrap();
     }
 }
 
-fn payload() -> &'static str {
-    "/repo/中文/src/[x] file.rs:L12-L13"
+fn target_pane(mode: &str) -> &'static str {
+    match mode {
+        "cross_workspace" | "popup" | "moved" => "w2:elsewhere",
+        "working" => "w1:busy",
+        "blocked" => "w1:blocked",
+        "background" => "w1:suspended",
+        "not_ready" => "w1:not-ready",
+        "launching" => "w1:launching",
+        "no_identity" => "w1:no-identity",
+        _ => "w1:codex",
+    }
+}
+
+fn payload(mode: &str) -> &'static str {
+    if mode == "comments" {
+        "/repo/中文/src/[x] file.rs:L12-L13\n\n这段为什么重试？\n请检查失败分支。"
+    } else {
+        "/repo/中文/src/[x] file.rs:L12-L13"
+    }
 }
 
 #[test]
@@ -254,25 +281,36 @@ fn agent_delivery_probe() {
         return;
     }
     let targets = available_agents().unwrap();
+    let mut expected = vec![
+        "w2:elsewhere",
+        "w1:codex",
+        "w1:claude",
+        "w1:pi",
+        "w1:gemini",
+        "w1:busy",
+        "w1:blocked",
+        "w1:unknown",
+        "w1:suspended",
+        "w1:not-ready",
+        "w1:launching",
+        "w1:no-identity",
+    ];
+    if mode == "popup" {
+        expected.insert(8, "w1:plugin");
+    }
     assert_eq!(
         targets
             .iter()
             .map(|target| target.pane_id.as_str())
             .collect::<Vec<_>>(),
-        vec![
-            "w2:elsewhere",
-            "w1:codex",
-            "w1:claude",
-            "w1:pi",
-            "w1:gemini"
-        ]
+        expected
     );
     assert_eq!(targets[0].name, "Review changes");
-    let mut target = if matches!(mode.as_str(), "cross_workspace" | "popup" | "moved") {
-        targets[0].clone()
-    } else {
-        targets[1].clone()
-    };
+    assert_eq!(targets.last().unwrap().status, "unknown");
+    let mut target = targets
+        .into_iter()
+        .find(|target| target.pane_id == target_pane(&mode))
+        .unwrap();
     if mode == "self" {
         target.pane_id = "w1:plugin".into();
     }
@@ -280,10 +318,13 @@ fn agent_delivery_probe() {
     let text = match mode.as_str() {
         "unsafe" => "unsafe\u{1b}[201~\r",
         "oversize" => oversized.as_str(),
-        _ => payload(),
+        _ => payload(&mode),
     };
     let result = send_selection(&target, text);
-    if matches!(mode.as_str(), "success" | "cross_workspace" | "popup") {
+    if matches!(
+        mode.as_str(),
+        "success" | "comments" | "cross_workspace" | "popup" | "working" | "blocked"
+    ) {
         assert!(matches!(result.unwrap(), SelectionDelivery::Focused));
     } else if mode == "focus_failed" {
         let SelectionDelivery::FocusFailed(error) = result.unwrap() else {
@@ -298,7 +339,8 @@ fn agent_delivery_probe() {
                 assert!(error.contains("changed occupants"), "{error}")
             }
             "closed" => assert!(error.contains("no longer available"), "{error}"),
-            "blocked" => assert!(error.contains("no longer ready"), "{error}"),
+            "not_ready" | "launching" => assert!(error.contains("input is not ready"), "{error}"),
+            "no_identity" => assert!(error.contains("no terminal identity"), "{error}"),
             "background" => assert!(error.contains("foreground"), "{error}"),
             "unsafe" => assert!(error.contains("control characters"), "{error}"),
             "oversize" => assert!(error.contains("128 KiB"), "{error}"),

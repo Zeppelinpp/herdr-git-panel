@@ -3,7 +3,7 @@ use crate::{
     diff::{DiffMode, Document, ExpandResult, PreparedContext, Row},
     git::DiffSource,
     host::{DiffData, SelectionDelivery},
-    review::{Delivery, Progress},
+    review::{CommentAction, Comments, Delivery, Progress},
     theme::{shortcut_hint, NAVIGATION},
 };
 use anyhow::Result;
@@ -63,6 +63,14 @@ struct Expansion {
     all: bool,
 }
 
+enum ReviewOverlay {
+    Comments(Box<Comments>),
+    Agent {
+        picker: Box<Delivery>,
+        draft: Option<Box<Comments>>,
+    },
+}
+
 pub(crate) struct Viewer {
     title: String,
     doc: Document,
@@ -77,7 +85,7 @@ pub(crate) struct Viewer {
     wake: Option<SyncSender<()>>,
     patch_identity: (usize, u64),
     selection: Option<usize>,
-    delivery: Option<Delivery>,
+    overlay: Option<ReviewOverlay>,
     agent_focused: bool,
 }
 
@@ -98,13 +106,13 @@ impl Viewer {
             pending: None,
             wake,
             selection: None,
-            delivery: None,
+            overlay: None,
             agent_focused: false,
         }
     }
 
     pub(crate) fn review_active(&self) -> bool {
-        self.selection.is_some() || self.delivery.is_some()
+        self.selection.is_some() || self.captures_input()
     }
 
     /// Embedded navigation may leave the diff only after reaching a boundary.
@@ -135,12 +143,18 @@ impl Viewer {
     }
 
     pub(crate) fn captures_input(&self) -> bool {
-        self.delivery.is_some()
+        self.overlay.is_some()
     }
 
     pub(crate) fn hide_review(&mut self) {
-        if let Some(delivery) = &mut self.delivery {
-            delivery.hide();
+        if let Some(ReviewOverlay::Agent { picker, .. }) = &mut self.overlay {
+            picker.hide();
+        }
+    }
+
+    pub(crate) fn paste(&mut self, value: &str) {
+        if let Some(ReviewOverlay::Comments(draft)) = &mut self.overlay {
+            draft.paste(value);
         }
     }
 
@@ -154,11 +168,22 @@ impl Viewer {
         Ok(format!("{}:L{start}-L{end}", source.review_path()))
     }
 
-    fn open_delivery(&mut self) {
+    fn choose_agent(&self, payload: String, draft: Option<Box<Comments>>) -> ReviewOverlay {
+        ReviewOverlay::Agent {
+            picker: Box::new(Delivery::new(payload, self.wake.clone())),
+            draft,
+        }
+    }
+
+    fn open_review(&mut self, write_comment: bool) {
         match self.selected_payload() {
-            Ok(payload) => {
+            Ok(reference) => {
                 self.status.clear();
-                self.delivery = Some(Delivery::new(payload, self.wake.clone()));
+                self.overlay = Some(if write_comment {
+                    ReviewOverlay::Comments(Box::new(Comments::new(reference)))
+                } else {
+                    self.choose_agent(reference, None)
+                });
             }
             Err(error) => self.status = error,
         }
@@ -234,14 +259,13 @@ impl Viewer {
 
     /// Worker completion wakes the same event loop as terminal input.
     pub(crate) fn poll(&mut self) -> bool {
-        let progress = self
-            .delivery
-            .as_mut()
-            .map(Delivery::poll)
-            .unwrap_or(Progress::Idle);
+        let progress = match &mut self.overlay {
+            Some(ReviewOverlay::Agent { picker, .. }) => picker.poll(),
+            _ => Progress::Idle,
+        };
         let changed = !matches!(progress, Progress::Idle);
         if let Progress::Sent(label, outcome) = progress {
-            self.delivery = None;
+            self.overlay = None;
             self.selection = None;
             self.status = match outcome {
                 SelectionDelivery::Focused => {
@@ -389,10 +413,23 @@ impl Viewer {
     }
 
     pub(crate) fn key(&mut self, key: KeyEvent) -> bool {
-        if let Some(delivery) = &mut self.delivery {
-            if delivery.key(key) {
-                self.delivery = None;
-            }
+        if let Some(overlay) = self.overlay.take() {
+            self.overlay = match overlay {
+                ReviewOverlay::Comments(mut draft) => match draft.key(key) {
+                    CommentAction::Edit => Some(ReviewOverlay::Comments(draft)),
+                    CommentAction::Back => None,
+                    CommentAction::ChooseAgent(payload) => {
+                        Some(self.choose_agent(payload, Some(draft)))
+                    }
+                },
+                ReviewOverlay::Agent { mut picker, draft } => {
+                    if picker.key(key) {
+                        draft.map(ReviewOverlay::Comments)
+                    } else {
+                        Some(ReviewOverlay::Agent { picker, draft })
+                    }
+                }
+            };
             return false;
         }
         if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
@@ -411,7 +448,7 @@ impl Viewer {
                     return true;
                 }
             }
-            KeyCode::Char('v' | 'p' | 'r' | ' ') if self.doc.patch_only() => (),
+            KeyCode::Char('v' | 'p' | 'c' | 'r' | ' ') if self.doc.patch_only() => (),
             KeyCode::Char('v') => {
                 self.selection = if self.selection.is_some() {
                     None
@@ -422,7 +459,8 @@ impl Viewer {
             KeyCode::Char('s') if !self.review_active() => {
                 self.toggle_mode();
             }
-            KeyCode::Char('p') => self.open_delivery(),
+            KeyCode::Char('p') => self.open_review(false),
+            KeyCode::Char('c') if self.selection.is_some() => self.open_review(true),
             KeyCode::Down => self.cursor = self.cursor.saturating_add(1),
             KeyCode::Up => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::PageDown => {
@@ -476,9 +514,13 @@ impl Viewer {
     }
 
     pub(crate) fn mouse(&mut self, mouse: MouseEvent) {
-        if let Some(delivery) = &mut self.delivery {
-            delivery.mouse(mouse);
-            return;
+        match &mut self.overlay {
+            Some(ReviewOverlay::Agent { picker, .. }) => {
+                picker.mouse(mouse);
+                return;
+            }
+            Some(ReviewOverlay::Comments(_)) => return,
+            None => (),
         }
         if !self.body.contains((mouse.column, mouse.row).into()) {
             return;
@@ -523,15 +565,20 @@ impl Viewer {
         focused: bool,
         embedded: bool,
     ) {
-        let rows = Layout::vertical([
+        let comments_height = match &self.overlay {
+            Some(ReviewOverlay::Comments(draft)) => draft.height(area.height),
+            _ => 0,
+        };
+        let [title_area, metadata_area, body, status_area, hints, comments] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Length(if self.doc.metadata().is_empty() { 0 } else { 1 }),
+            Constraint::Length(u16::from(!self.doc.metadata().is_empty())),
             Constraint::Min(1),
-            Constraint::Length(if self.status.is_empty() { 0 } else { 1 }),
-            Constraint::Length(1),
+            Constraint::Length(u16::from(!self.status.is_empty())),
+            Constraint::Length(u16::from(comments_height == 0)),
+            Constraint::Length(comments_height),
         ])
-        .split(area);
-        self.body = rows[2];
+        .areas(area);
+        self.body = body;
         self.clamp();
         let title: String = self
             .title
@@ -540,11 +587,11 @@ impl Viewer {
             .collect();
         frame.render_widget(
             Paragraph::new(title).style(Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD)),
-            rows[0],
+            title_area,
         );
         frame.render_widget(
             Paragraph::new(self.doc.metadata()).style(Style::new().fg(Color::Yellow)),
-            rows[1],
+            metadata_area,
         );
         for screen in 0..self.body.height {
             let index = self.top + usize::from(screen);
@@ -587,7 +634,7 @@ impl Viewer {
         }
         frame.render_widget(
             Paragraph::new(self.status.as_str()).style(Style::new().fg(Color::Yellow)),
-            rows[3],
+            status_area,
         );
         let layout = match self.doc.mode() {
             DiffMode::Unified => "s split",
@@ -597,7 +644,7 @@ impl Viewer {
         let shortcuts: &[&str] = if self.doc.patch_only() {
             &[layout, "←→ pan", "[ ] changes", close]
         } else if self.selection.is_some() {
-            &["↑↓ extend", "p send to agent", "v/Esc cancel"]
+            &["c comment", "p send to agent", "↑↓ extend", "v/Esc cancel"]
         } else if self.doc.is_empty() {
             &["r refresh", close]
         } else {
@@ -619,10 +666,12 @@ impl Viewer {
         let hint = shortcut_hint(shortcuts, area.width);
         frame.render_widget(
             Paragraph::new(hint).style(Style::new().fg(Color::Gray)),
-            rows[4],
+            hints,
         );
-        if let Some(delivery) = &mut self.delivery {
-            delivery.render(frame, area);
+        match &mut self.overlay {
+            Some(ReviewOverlay::Comments(draft)) => draft.render(frame, comments),
+            Some(ReviewOverlay::Agent { picker, .. }) => picker.render(frame, area),
+            None => (),
         }
     }
 }

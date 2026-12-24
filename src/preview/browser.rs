@@ -80,7 +80,9 @@ impl Browser {
     }
 
     pub(crate) fn paste(&mut self, value: &str) {
-        if self.focus_files {
+        if self.preview.captures_input() {
+            self.preview.paste(value);
+        } else if self.focus_files {
             self.update_tree(|tree| tree.paste(value));
         }
     }
