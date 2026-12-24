@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1] - 2026-12-25
+
+### Added
+
+- In a GitHub PR or GitLab MR, press `Shift+D` to open the diff. Use `v` to select lines, `c` to write a comment, or `p` to send the reference alone to an agent.
+- Remote references link to the file and line range at the diff's commit whenever the forge supplies enough information. A selection containing only deletions uses the old revision. If a revision cannot be determined, the reference includes the request URL, file, side and line range.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added
