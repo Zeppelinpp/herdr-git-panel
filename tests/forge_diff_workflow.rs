@@ -19,12 +19,15 @@ fn read_only_forge_diffs() {
 printf '%s %s\n' "${0##*/}" "$*" >> invocations
 [ "$#" = 6 ] && [ "$1 $2 $4 $5" = 'api --hostname --method GET' ] || exit 1
 case "$6" in
+  */compare/*) cat compare ;;
+  projects/99) cat fork ;;
   *'&page=1')
     if test -f http-status; then
       echo "glab: HTTP $(cat http-status)" >&2
       echo 'private-token' >&2
       exit 1
     fi
+    if test -f updated-after-page1; then mv updated-after-page1 detail; fi
     cat page1 ;;
   */7/changes) cat legacy ;;
   *'&page=2')
@@ -94,6 +97,10 @@ esac
     let files = gitlab().unwrap();
     assert_eq!(files.len(), 1);
     assert!(files[0].patch.contains("-old\n+new"));
+    assert_eq!(
+        files[0].reference.new_lines(1, 1),
+        "https://code.example.com/group/sub/repo/-/merge_requests/7 · lib.rs:L1-L1 (new side)"
+    );
     assert!(fs::read_to_string("invocations")
         .unwrap()
         .ends_with("/7/changes\n"));
@@ -118,6 +125,74 @@ esac
         .unwrap()
         .contains("/changes"));
     fs::remove_file("http-status").unwrap();
+    fs::remove_file("invocations").unwrap();
+
+    let head = "a".repeat(40);
+    let base = "b".repeat(40);
+    let merge_base = "c".repeat(40);
+    let gitlab_detail = json!({
+        "iid":7, "changes_count":"1", "source_project_id":99, "target_project_id":3,
+        "diff_refs":{"head_sha":head,"base_sha":merge_base,"start_sha":base},
+        "web_url":"https://code.example.com/group/sub/repo/-/merge_requests/7"
+    });
+    respond("detail", gitlab_detail.clone());
+    respond("fork", json!({"id":99,"path_with_namespace":"other/fork"}));
+    respond(
+        "page1",
+        json!([{"old_path":"src/before #.rs","new_path":"src/新 file.rs","renamed_file":true,"diff":"@@ -9 +9 @@\n-old\n+new"}]),
+    );
+    let file = &gitlab().unwrap()[0];
+    assert_eq!(
+        file.reference.new_lines(9, 11),
+        format!("https://code.example.com/other/fork/-/blob/{head}/src/%E6%96%B0%20file.rs#L9-11")
+    );
+    assert_eq!(
+        file.reference.old_lines(9, 9),
+        format!(
+            "https://code.example.com/group/sub/repo/-/blob/{merge_base}/src/before%20%23.rs#L9"
+        )
+    );
+    let mut changed_gitlab = gitlab_detail;
+    changed_gitlab["diff_refs"]["head_sha"] = json!("d".repeat(40));
+    respond("updated-after-page1", changed_gitlab);
+    assert!(gitlab()
+        .unwrap_err()
+        .to_string()
+        .contains("changed while loading"));
+    fs::remove_file("invocations").unwrap();
+
+    let github_detail = json!({
+        "number":7, "changed_files":1, "base":{"sha":base},
+        "head":{"sha":head,"repo":{"full_name":"author/fork"}},
+        "html_url":"https://github.com/org/repo/pull/7"
+    });
+    respond("detail", github_detail);
+    respond("compare", json!({"merge_base_commit":{"sha":merge_base}}));
+    respond(
+        "page1",
+        json!([{"filename":"src/next.rs","previous_filename":"src/prior.rs","status":"renamed","patch":"@@ -9 +9 @@\n-old\n+new"}]),
+    );
+    let file = &github().unwrap()[0];
+    assert_eq!(
+        file.reference.new_lines(9, 11),
+        format!("https://github.com/author/fork/blob/{head}/src/next.rs#L9-L11")
+    );
+    assert_eq!(
+        file.reference.old_lines(9, 11),
+        format!("https://github.com/org/repo/blob/{merge_base}/src/prior.rs#L9-L11")
+    );
+    assert!(fs::read_to_string("invocations")
+        .unwrap()
+        .contains(&format!(
+            "repos/org/repo/compare/{base}...{head}?per_page=1&page=2"
+        )));
+    // For historical PRs whose base tip already contains head, a current
+    // three-dot comparison cannot identify the old patch coordinates.
+    respond("compare", json!({"merge_base_commit":{"sha":head}}));
+    assert_eq!(
+        github().unwrap()[0].reference.old_lines(9, 9),
+        "https://github.com/org/repo/pull/7 · src/prior.rs:L9-L9 (old side)"
+    );
     fs::remove_file("invocations").unwrap();
 
     respond("detail", json!({"iid":7,"changes_count":"7"}));

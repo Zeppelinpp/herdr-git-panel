@@ -137,6 +137,7 @@ pub fn commits(
 
 const LIMIT: usize = 30;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Provider {
     GitHub,
     GitLab,
@@ -223,15 +224,8 @@ impl Forge {
                 remote.host
             ),
         };
-        let mut parts = remote.project.split('/');
-        let depth = parts.clone().count();
         ensure!(
-            depth >= 2
-                && (depth == 2 || matches!(provider, Provider::GitLab))
-                && parts.all(|part| !matches!(part, "" | "." | "..")
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))),
+            valid_project(&remote.project, provider),
             "Invalid forge project path"
         );
         Ok(Self { remote, provider })
@@ -394,12 +388,21 @@ impl Forge {
                 description: description(&row["description"])?,
             },
         };
-        let url = Url::parse(&request.url).context("Invalid request URL")?;
+        self.request_url(&request.url, request.number)?;
+        Ok(request)
+    }
+
+    fn request_path(&self, number: u64) -> String {
         let route = match self.provider {
             Provider::GitHub => "pull",
             Provider::GitLab => "-/merge_requests",
         };
-        let path = format!("/{}/{route}/{}", self.remote.project, request.number);
+        format!("/{}/{route}/{number}", self.remote.project)
+    }
+
+    fn request_url(&self, raw: &str, number: u64) -> Result<Url> {
+        let url = Url::parse(raw).context("Invalid request URL")?;
+        let path = self.request_path(number);
         ensure!(
             matches!(url.scheme(), "http" | "https")
                 && url.host_str() == Some(&self.remote.host)
@@ -408,12 +411,25 @@ impl Forge {
                 && url.query().is_none()
                 && url.fragment().is_none()
                 && url.path().eq_ignore_ascii_case(&path)
-                && url.as_str() == request.url
-                && !request.url.chars().any(char::is_control),
+                && url.as_str() == raw
+                && !raw.chars().any(char::is_control),
             "Unexpected request URL"
         );
-        Ok(request)
+        Ok(url)
     }
+}
+
+fn valid_project(project: &str, provider: Provider) -> bool {
+    let mut parts = project.split('/');
+    let depth = parts.clone().count();
+    depth >= 2
+        && (depth == 2 || provider == Provider::GitLab)
+        && parts.all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        })
 }
 
 fn encode(value: &str) -> String {

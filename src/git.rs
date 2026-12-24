@@ -872,6 +872,7 @@ impl Repo {
                 },
                 content,
             }),
+            remote_reference: None,
         })
     }
 
@@ -911,6 +912,7 @@ impl Repo {
                 },
                 content,
             }),
+            remote_reference: None,
         })
     }
 

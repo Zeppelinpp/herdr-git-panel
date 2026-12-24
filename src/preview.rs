@@ -3,6 +3,7 @@
 //! sleeps until that deadline or a completion; idle previews have no timer.
 use crate::{
     diff_view::Viewer,
+    forge::diff::Reference,
     git::{ChangeKind, FileStat, Repo, WorkingFile},
     host::{DiffData, DiffMode},
 };
@@ -44,6 +45,7 @@ impl ReviewFile {
                 reference,
                 path: file.path,
                 patch: file.patch.into(),
+                locator: std::sync::Arc::new(file.reference),
             },
             counts: file.counts,
         }
@@ -81,6 +83,7 @@ pub(crate) enum Request {
         reference: String,
         path: String,
         patch: std::sync::Arc<str>,
+        locator: std::sync::Arc<Reference>,
     },
 }
 
@@ -101,10 +104,12 @@ impl Request {
                 reference,
                 path,
                 patch,
+                locator,
             } => Ok(DiffData {
                 title: format!("{reference} · {path}"),
                 patch: patch.to_string(),
                 source: None,
+                remote_reference: Some(locator.clone()),
             }),
         }
     }
@@ -213,13 +218,9 @@ impl Preview {
             result,
         });
         thread::spawn(move || {
-            let prepared = request.read(&repo).map(|data| {
-                let mut viewer = Viewer::new(data, mode, wake.clone());
-                if matches!(request, Request::Remote { .. }) {
-                    viewer.limit_to_patch();
-                }
-                viewer
-            });
+            let prepared = request
+                .read(&repo)
+                .map(|data| Viewer::new(data, mode, wake.clone()));
             let _ = sender.send(prepared);
             if let Some(wake) = wake {
                 let _ = wake.try_send(());
@@ -527,6 +528,7 @@ mod tests {
                 title: label.into(),
                 patch: format!("@@ -1 +1 @@\n-old\n+{label}\n"),
                 source: None,
+                remote_reference: None,
             },
             DiffMode::Unified,
             None,

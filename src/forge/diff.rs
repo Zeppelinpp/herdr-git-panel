@@ -1,15 +1,208 @@
 //! Read-only review of the patches supplied by the selected forge.
-use super::{Forge, HttpError, Provider};
+use super::{valid_project, Forge, HttpError, Provider};
 use crate::git::Repo;
 use anyhow::{anyhow, ensure, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use url::Url;
 
 #[derive(Debug)]
 pub struct File {
     pub path: String,
     pub patch: String,
     pub counts: Option<(usize, usize)>,
+    pub reference: Reference,
+}
+
+/// File coordinates in the forge snapshot, independent of any local checkout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reference {
+    request_url: String,
+    provider: Provider,
+    old: FileLink,
+    new: FileLink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileLink {
+    path: String,
+    blob_url: Option<String>,
+}
+
+impl Reference {
+    pub fn new_lines(&self, start: usize, end: usize) -> String {
+        self.lines(&self.new, "new side", start, end)
+    }
+
+    pub fn old_lines(&self, start: usize, end: usize) -> String {
+        self.lines(&self.old, "old side", start, end)
+    }
+
+    fn lines(&self, file: &FileLink, side: &str, start: usize, end: usize) -> String {
+        if let Some(url) = &file.blob_url {
+            let anchor = if start == end {
+                format!("L{start}")
+            } else if self.provider == Provider::GitLab {
+                format!("L{start}-{end}")
+            } else {
+                format!("L{start}-L{end}")
+            };
+            return format!("{url}#{anchor}");
+        }
+        format!(
+            "{} · {}:L{start}-L{end} ({side})",
+            self.request_url, file.path
+        )
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn gitlab_fixture_reference(path: &str) -> Reference {
+    let provider = Provider::GitLab;
+    let project = "org/project";
+    let request = Url::parse("https://gitlab.example.com/org/project/-/merge_requests/45").unwrap();
+    ReviewLinks {
+        old: blob_root(&request, provider, project, &"a".repeat(40)),
+        new: blob_root(&request, provider, project, &"b".repeat(40)),
+        provider,
+        request,
+    }
+    .file((path, path.into()), (path, path.into()))
+}
+
+struct ReviewLinks {
+    request: Url,
+    provider: Provider,
+    old: Option<Url>,
+    new: Option<Url>,
+}
+
+impl ReviewLinks {
+    fn resolve(forge: &Forge, repo: &Repo, detail: &Value, number: u64) -> Result<Self> {
+        let project = &forge.remote.project;
+        let provider = forge.provider;
+        let url_key = match provider {
+            Provider::GitHub => "html_url",
+            Provider::GitLab => "web_url",
+        };
+        let request = match detail[url_key]
+            .as_str()
+            .and_then(|raw| forge.request_url(raw, number).ok())
+        {
+            Some(url) => url,
+            None => Url::parse(&format!(
+                "https://{}{}",
+                forge.remote.host,
+                forge.request_path(number)
+            ))?,
+        };
+        let (head_project, head, base) = match provider {
+            Provider::GitLab => {
+                let head = oid(&detail["diff_refs"]["head_sha"]);
+                let source = head.and_then(|_| gitlab_source_project(forge, repo, detail));
+                (
+                    source,
+                    head,
+                    oid(&detail["diff_refs"]["base_sha"]).map(str::to_owned),
+                )
+            }
+            Provider::GitHub => {
+                let head = oid(&detail["head"]["sha"]);
+                let head_project = detail["head"]["repo"]["full_name"]
+                    .as_str()
+                    .filter(|name| valid_project(name, provider))
+                    .unwrap_or(project)
+                    .to_owned();
+                // PR patches use a three-dot comparison. The base branch tip can
+                // have different old-side line numbers from the actual merge base.
+                let base = oid(&detail["base"]["sha"])
+                    .zip(head)
+                    .and_then(|(base, head)| {
+                        let endpoint =
+                            format!("repos/{project}/compare/{base}...{head}?per_page=1&page=2");
+                        let result = forge.query(repo, &endpoint).ok()?;
+                        // When the base tip already contains head but the PR
+                        // still exposes a historical patch, this is not its base.
+                        oid(&result["merge_base_commit"]["sha"])
+                            .filter(|sha| !sha.eq_ignore_ascii_case(head))
+                            .map(str::to_owned)
+                    });
+                (Some(head_project), head, base)
+            }
+        };
+        Ok(Self {
+            old: base
+                .as_deref()
+                .and_then(|sha| blob_root(&request, provider, project, sha)),
+            new: head
+                .zip(head_project.as_deref())
+                .and_then(|(sha, project)| blob_root(&request, provider, project, sha)),
+            provider,
+            request,
+        })
+    }
+
+    fn file(&self, old: (&str, String), new: (&str, String)) -> Reference {
+        let link = |root: Option<&Url>, (raw, path)| FileLink {
+            path,
+            blob_url: file_url(root, raw),
+        };
+        Reference {
+            request_url: self.request.to_string(),
+            provider: self.provider,
+            old: link(self.old.as_ref(), old),
+            new: link(self.new.as_ref(), new),
+        }
+    }
+}
+
+fn gitlab_source_project(forge: &Forge, repo: &Repo, detail: &Value) -> Option<String> {
+    let Some(source) = detail["source_project_id"].as_u64() else {
+        return Some(forge.remote.project.clone());
+    };
+    if detail["target_project_id"] == source {
+        return Some(forge.remote.project.clone());
+    }
+    // MR details identify a fork by ID; resolve the path on the same forge.
+    let project = forge.query(repo, &format!("projects/{source}")).ok()?;
+    if project["id"] != source {
+        return None;
+    }
+    project["path_with_namespace"]
+        .as_str()
+        .filter(|name| valid_project(name, Provider::GitLab))
+        .map(str::to_owned)
+}
+
+fn oid(value: &Value) -> Option<&str> {
+    value.as_str().filter(|sha| {
+        matches!(sha.len(), 40 | 64)
+            && sha.bytes().all(|c| c.is_ascii_hexdigit())
+            && sha.bytes().any(|c| c != b'0')
+    })
+}
+
+fn blob_root(request: &Url, provider: Provider, project: &str, sha: &str) -> Option<Url> {
+    let mut url = request.clone();
+    {
+        let mut path = url.path_segments_mut().ok()?;
+        path.clear().extend(project.split('/'));
+        if provider == Provider::GitLab {
+            path.push("-");
+        }
+        path.push("blob").push(sha);
+    }
+    Some(url)
+}
+
+fn file_url(root: Option<&Url>, raw: &str) -> Option<String> {
+    if raw.split('/').any(|name| matches!(name, "" | "." | "..")) {
+        return None;
+    }
+    let mut url = root?.clone();
+    url.path_segments_mut().ok()?.extend(raw.split('/'));
+    Some(url.into())
 }
 
 const PER_PAGE: usize = 100;
@@ -44,6 +237,7 @@ pub fn files(
     ensure!(count > 0, "No changed files available for this request");
     ensure!(count <= MAX_FILES as u64, "Diff exceeds {MAX_FILES} files");
     let count = count as usize;
+    let links = ReviewLinks::resolve(&forge, repo, &detail, number)?;
     let mut files = Vec::with_capacity(count);
     let mut paths = HashSet::new();
     let mut bytes = 0;
@@ -81,7 +275,7 @@ pub fn files(
         );
         for row in rows {
             let change = Change::deserialize(row).map_err(|_| anyhow!("Invalid changed file"))?;
-            let file = change.file(&forge.provider)?;
+            let file = change.file(&links)?;
             bytes += file.path.len() + file.patch.len();
             ensure!(bytes <= MAX_BYTES, "Diff exceeds 8 MiB");
             ensure!(
@@ -91,7 +285,9 @@ pub fn files(
             files.push(file);
         }
     }
-    if page > 1 {
+    // A link is only valid for the patch revision that supplied the line
+    // numbers. Recheck even a single page when generating commit permalinks.
+    if page > 1 || links.old.is_some() || links.new.is_some() {
         let latest = forge.query(repo, &request)?;
         let unchanged = match forge.provider {
             Provider::GitHub => ["head", "base"].iter().all(|&side| {
@@ -102,7 +298,7 @@ pub fn files(
             }
         };
         ensure!(
-            unchanged,
+            latest[id] == number && unchanged,
             "Request changed while loading files; refresh the request"
         );
     }
@@ -145,15 +341,16 @@ struct Change<'a> {
 }
 
 impl Change<'_> {
-    fn file(self, provider: &Provider) -> Result<File> {
-        let status = match provider {
+    fn file(self, links: &ReviewLinks) -> Result<File> {
+        let status = match links.provider {
             Provider::GitHub => self.status.context("Missing GitHub file status")?,
             Provider::GitLab if self.new_file => Status::Added,
             Provider::GitLab if self.deleted_file => Status::Removed,
             Provider::GitLab if self.renamed_file => Status::Renamed,
             Provider::GitLab => Status::Modified,
         };
-        let old = path(self.old_path.unwrap_or(self.new_path))?;
+        let old_path = self.old_path.unwrap_or(self.new_path);
+        let old = path(old_path)?;
         let new = path(self.new_path)?;
         let mut patch = format!("diff --git a/{old} b/{new}\n");
         if status == Status::Renamed {
@@ -227,10 +424,16 @@ impl Change<'_> {
                 "Incomplete file patch from forge"
             );
         }
+        let display_path = if status == Status::Removed {
+            old.clone()
+        } else {
+            new.clone()
+        };
         Ok(File {
-            path: if status == Status::Removed { old } else { new },
+            path: display_path,
             patch,
             counts,
+            reference: links.file((old_path, old), (self.new_path, new)),
         })
     }
 }

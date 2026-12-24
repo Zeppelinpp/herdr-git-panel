@@ -112,6 +112,10 @@ impl Browser {
         match navigation {
             Some(KeyCode::Esc | KeyCode::Char('q')) => return true,
             Some(KeyCode::Enter | KeyCode::Right) => self.focus_files = false,
+            Some(KeyCode::Char('v' | 'c' | 'p')) if self.preview.available() => {
+                self.focus_files = false;
+                return self.preview.key(key);
+            }
             Some(KeyCode::Char('r' | 's')) => return self.preview.key(key),
             _ => (),
         }
@@ -185,7 +189,10 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{forge::diff::File, preview::ReviewFile};
+    use crate::{
+        forge::diff::{gitlab_fixture_reference, File},
+        preview::ReviewFile,
+    };
     use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
@@ -206,6 +213,7 @@ mod tests {
                     path: path.into(),
                     patch: patch.into(),
                     counts: None,
+                    reference: gitlab_fixture_reference(path),
                 },
             )
         })
@@ -224,9 +232,7 @@ mod tests {
             Some(wake),
         );
         let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
-        let mut screen = |browser: &mut Browser| -> String {
-            events.recv_timeout(Duration::from_secs(5)).unwrap();
-            browser.poll();
+        let mut draw = |browser: &mut Browser| -> String {
             terminal.draw(|f| browser.render(f, f.area())).unwrap();
             terminal
                 .backend()
@@ -236,16 +242,49 @@ mod tests {
                 .map(|cell| cell.symbol())
                 .collect()
         };
-        let first = screen(&mut browser);
-        assert!(first.contains("!45 · src/lib.rs") && first.contains("+ remote"));
+        let wait_for_patch =
+            |browser: &mut Browser, draw: &mut dyn FnMut(&mut Browser) -> String, text: &str| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    browser.poll();
+                    let screen = draw(browser);
+                    if screen.contains(text) {
+                        return screen;
+                    }
+                    events
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                }
+            };
+        let first = wait_for_patch(&mut browser, &mut draw, "+ remote");
+        assert!(first.contains("!45 · src/lib.rs"));
         assert!(first.contains("4 unchanged lines outside patch"));
-        assert!(!first.contains("Enter to load") && !first.contains("p agent"));
+        assert!(!first.contains("Enter to load"));
+        assert!(first.contains("v select") && first.contains("p agent"));
+
+        // Start selecting straight from the file list, then move onto a source
+        // row. The popup routes input to the same comment field as local diffs.
+        browser.key(KeyCode::Char('v').into());
+        browser.key(KeyCode::Down.into());
+        assert!(draw(&mut browser).contains("c comment"));
+        browser.key(KeyCode::Char('c').into());
+        browser.paste("Why change this?");
+        let draft = draw(&mut browser);
+        assert!(draft.contains("Comments") && draft.contains("/src/lib.rs#L5"));
+        assert!(draft.contains("Why change this?"));
+        browser.key(KeyCode::Enter.into());
+        assert!(draw(&mut browser).contains("Send diff location"));
+        browser.key(KeyCode::Esc.into());
+        assert!(draw(&mut browser).contains("Why change this?"));
+        browser.key(KeyCode::Esc.into());
+        browser.key(KeyCode::Esc.into());
+        browser.key(KeyCode::Tab.into());
         browser.key(KeyCode::Char('j').into());
         browser
             .preview
             .start_latest(browser.preview.deadline.unwrap());
-        let second = screen(&mut browser);
+        let second = wait_for_patch(&mut browser, &mut draw, "No text patch supplied");
         assert!(second.contains("!45 · picture.png"));
-        assert!(second.contains("No text patch supplied"));
+        assert!(!second.contains("v select") && !second.contains("p agent"));
     }
 }

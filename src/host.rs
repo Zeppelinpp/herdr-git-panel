@@ -563,6 +563,8 @@ pub struct DiffData {
     pub patch: String,
     #[serde(default)]
     pub source: Option<DiffSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_reference: Option<std::sync::Arc<crate::forge::diff::Reference>>,
 }
 /// Local reviews carry the first patch and lazy file requests. A remote review
 /// carries only the forge's immutable patches; no path is read from disk.

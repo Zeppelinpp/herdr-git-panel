@@ -1,6 +1,7 @@
 //! Shared diff rendering and interaction for inline previews and popup views.
 use crate::{
     diff::{DiffMode, Document, ExpandResult, PreparedContext, Row},
+    forge::diff::Reference,
     git::DiffSource,
     host::{DiffData, SelectionDelivery},
     review::{CommentAction, Comments, Delivery, Progress},
@@ -17,7 +18,10 @@ use ratatui::{
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Arc,
+    },
     thread,
 };
 
@@ -30,6 +34,7 @@ struct ReadyDiff {
     title: String,
     doc: Document,
     source: Option<DiffSource>,
+    remote_reference: Option<Arc<Reference>>,
     patch_identity: (usize, u64),
 }
 
@@ -41,11 +46,16 @@ impl ReadyDiff {
                 .split_once(" · ")
                 .map_or(data.title.as_str(), |(_, path)| path)
         });
+        let mut doc = Document::with_mode(&data.patch, mode, path);
+        if data.remote_reference.is_some() {
+            doc.limit_to_patch();
+        }
         Self {
             patch_identity: patch_identity(&data.patch),
-            doc: Document::with_mode(&data.patch, mode, path),
+            doc,
             title: data.title,
             source: data.source,
+            remote_reference: data.remote_reference,
         }
     }
 }
@@ -75,6 +85,7 @@ pub(crate) struct Viewer {
     title: String,
     doc: Document,
     source: Option<DiffSource>,
+    remote_reference: Option<Arc<Reference>>,
     top: usize,
     cursor: usize,
     horizontal: usize,
@@ -97,6 +108,7 @@ impl Viewer {
             title: ready.title,
             doc: ready.doc,
             source: ready.source,
+            remote_reference: ready.remote_reference,
             top: 0,
             cursor: 0,
             horizontal: 0,
@@ -159,9 +171,18 @@ impl Viewer {
     }
 
     fn selected_payload(&self) -> std::result::Result<String, String> {
-        let (start, end) = self
-            .doc
-            .selected_line_range(self.selection.unwrap_or(self.cursor), self.cursor)?;
+        let anchor = self.selection.unwrap_or(self.cursor);
+        let range = self.doc.selected_line_range(anchor, self.cursor);
+        if let Some(reference) = &self.remote_reference {
+            if let Ok((start, end)) = range {
+                return Ok(reference.new_lines(start, end));
+            }
+            if let Some((start, end)) = self.doc.selected_old_line_range(anchor, self.cursor) {
+                return Ok(reference.old_lines(start, end));
+            }
+            return Err("Select a source line supplied by the forge before sending".into());
+        }
+        let (start, end) = range?;
         let source = self.source.as_ref().ok_or_else(|| {
             "Reopen this diff from the file list to include source information".to_string()
         })?;
@@ -194,7 +215,9 @@ impl Viewer {
     pub(crate) fn reconcile(&mut self, mut next: Self) {
         let same_content = match (&self.source, &next.source) {
             (Some(a), Some(b)) => a.same_content(b),
-            (None, None) => self.title == next.title,
+            (None, None) => {
+                self.title == next.title && self.remote_reference == next.remote_reference
+            }
             _ => false,
         };
         if same_content && self.patch_identity == next.patch_identity {
@@ -320,6 +343,7 @@ impl Viewer {
                 self.doc = data.doc;
                 self.doc.set_mode(mode);
                 self.source = data.source;
+                self.remote_reference = data.remote_reference;
                 self.patch_identity = data.patch_identity;
                 self.pending = None;
                 self.cursor = position
@@ -390,8 +414,8 @@ impl Viewer {
         }
     }
 
-    pub(crate) fn limit_to_patch(&mut self) {
-        self.doc.limit_to_patch();
+    fn can_select_lines(&self) -> bool {
+        !self.doc.patch_only() || !self.doc.is_empty()
     }
 
     fn expand(&mut self, bottom: bool, all: bool) {
@@ -448,7 +472,8 @@ impl Viewer {
                     return true;
                 }
             }
-            KeyCode::Char('v' | 'p' | 'c' | 'r' | ' ') if self.doc.patch_only() => (),
+            KeyCode::Char('v' | 'p' | 'c') if !self.can_select_lines() => (),
+            KeyCode::Char('r' | ' ') if self.doc.patch_only() => (),
             KeyCode::Char('v') => {
                 self.selection = if self.selection.is_some() {
                     None
@@ -541,7 +566,7 @@ impl Viewer {
             MouseEventKind::Down(MouseButton::Left) => {
                 let previous = self.cursor;
                 self.cursor = self.top + usize::from(mouse.row - self.body.y);
-                if !self.doc.patch_only() && !self.doc.is_fold(self.cursor) {
+                if self.can_select_lines() && !self.doc.is_fold(self.cursor) {
                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                         self.selection.get_or_insert(previous);
                     } else {
@@ -641,10 +666,19 @@ impl Viewer {
             DiffMode::SideBySide => "s unified",
         };
         let close = if embedded { "Esc files" } else { "q close" };
-        let shortcuts: &[&str] = if self.doc.patch_only() {
-            &[layout, "←→ pan", "[ ] changes", close]
-        } else if self.selection.is_some() {
+        let shortcuts: &[&str] = if self.selection.is_some() {
             &["c comment", "p send to agent", "↑↓ extend", "v/Esc cancel"]
+        } else if self.doc.patch_only() && self.can_select_lines() {
+            &[
+                "v select",
+                "p agent",
+                layout,
+                "←→ pan",
+                "[ ] changes",
+                close,
+            ]
+        } else if self.doc.patch_only() {
+            &[layout, "←→ pan", "[ ] changes", close]
         } else if self.doc.is_empty() {
             &["r refresh", close]
         } else {
@@ -779,6 +813,7 @@ mod tests {
             title: "unstaged · 中文.rs".into(),
             patch,
             source: None,
+            remote_reference: None,
         }
     }
 
@@ -1151,6 +1186,36 @@ mod tests {
         assert_eq!(
             viewer.selected_payload().unwrap(),
             format!("{}:L2-L3", root.path().join(path).display())
+        );
+    }
+
+    #[test]
+    fn remote_selection_uses_the_old_revision_for_deletions_and_new_revision_for_mixed_rows() {
+        use crate::forge::diff::gitlab_fixture_reference;
+
+        let mut patch = data(
+            "@@ -10,3 +10,2 @@\n-deleted line\n-removed too\n+replacement\n unchanged\n".into(),
+        );
+        patch.remote_reference = Some(Arc::new(gitlab_fixture_reference("src/path new#.rs")));
+        let mut viewer = Viewer::new(patch, DiffMode::Unified, None);
+        viewer.cursor = viewer.doc.row_for_source(Some(10), None).unwrap();
+        viewer.key(KeyCode::Char('v').into());
+        viewer.key(KeyCode::Down.into());
+        assert_eq!(
+            viewer.selected_payload().unwrap(),
+            format!(
+                "https://gitlab.example.com/org/project/-/blob/{}/src/path%20new%23.rs#L10-11",
+                "a".repeat(40)
+            )
+        );
+        viewer.key(KeyCode::Down.into());
+        viewer.key(KeyCode::Down.into());
+        assert_eq!(
+            viewer.selected_payload().unwrap(),
+            format!(
+                "https://gitlab.example.com/org/project/-/blob/{}/src/path%20new%23.rs#L10-11",
+                "b".repeat(40)
+            )
         );
     }
 

@@ -588,13 +588,30 @@ impl Document {
         if start >= self.len || end >= self.len {
             return Err("Select source lines from this diff before sending".into());
         }
+        self.visible_line_range(start, end, |(_, new)| new)
+            .ok_or_else(|| {
+                "Selection has no lines in the new file; select added or context lines".into()
+            })
+    }
+
+    pub fn selected_old_line_range(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        self.visible_line_range(start, end, |(old, _)| old)
+    }
+
+    fn visible_line_range(
+        &self,
+        start: usize,
+        end: usize,
+        coordinate: impl Fn((Option<usize>, Option<usize>)) -> Option<usize>,
+    ) -> Option<(usize, usize)> {
+        if start >= self.len || end >= self.len {
+            return None;
+        }
         let mut lines = (start.min(end)..=start.max(end))
             .filter(|&row| !self.is_fold(row))
-            .filter_map(|row| self.source_line(row)?.1);
-        let first = lines
-            .next()
-            .ok_or("Selection has no lines in the new file; select added or context lines")?;
-        Ok((first, lines.next_back().unwrap_or(first)))
+            .filter_map(|row| coordinate(self.source_line(row)?));
+        let first = lines.next()?;
+        Some((first, lines.next_back().unwrap_or(first)))
     }
 
     pub fn row_for_source(&self, old: Option<usize>, new: Option<usize>) -> Option<usize> {

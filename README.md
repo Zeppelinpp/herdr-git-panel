@@ -133,8 +133,8 @@ on release, and the mouse wheel still scrolls. The view stays fixed during a dra
 to the hosting terminal (also over SSH), so that terminal must allow clipboard writes.
 Selections above 192 KiB of UTF-8 text are rejected without changing the clipboard.
 
-In either local diff view, press `v` and move with arrows or `j` / `k` to select
-source lines for an agent. Shift-click can also extend the range when the terminal
+In local diffs and MR or PR reviews, press `v` and move with arrows or `j` / `k`
+to select source lines for an agent. Shift-click can also extend the range when the terminal
 forwards it. Press `p` to send the reference alone, or `c` to open **Comments**
 for that range. The editor follows the cursor as you type, move or paste text.
 Use `Shift+Enter` or `Alt+Enter` for a new line and `Enter` to choose an agent.
@@ -147,14 +147,17 @@ primary Space when it is open. It selects an agent in the current Space if
 there is one. Use arrows, `j` / `k` or page keys to move between agents. Press
 `r` to refresh and keep the same pane selected if it is still listed.
 
-Press `Enter` or **Send** in the picker to paste `/absolute/path/to/file.rs:L12-L18`
-followed by a blank line and your comment, if you wrote one. Before pasting, the
-panel verifies that the same agent still owns the foreground terminal and that
+Press `Enter` or **Send** in the picker to paste the reference, followed by a
+blank line and your comment if you wrote one. A local reference looks like
+`/absolute/path/to/file.rs:L12-L18`. An MR or PR reference links to the file and
+lines at the diff's commit on GitLab or GitHub. Before pasting, the panel
+verifies that the same agent still owns the foreground terminal and that
 its input is ready. The picker sends no submit key. Multi-line drafts rely on
 bracketed paste in the target terminal app. On success, the diff popup closes if
 open and focus moves to the agent pane. The first and last selected
 lines on the new side set the range. Deleted rows and fold markers are skipped
-when finding the endpoints. A selection needs at least one added or context line.
+when finding the endpoints in a local diff. In an MR or PR review, a selection
+containing only deleted lines uses the old side instead.
 Review or edit the location there and press Enter to submit. Escape first cancels
 the target picker or selection, then returns from the inline diff to the file list.
 
@@ -209,13 +212,15 @@ same request.
 
 ![Reviewing !145 with the changed file tree and a side-by-side diff of conversation.rs](docs/mr-review-preview.png)
 
-MR review reads a snapshot of the patches supplied by the forge. It never checks
-out a branch or reads the local working copy for missing context. Use `Tab` to
-switch panes. Local agent ranges and loading additional
-context are disabled. Reopen the review to get updated patches. Binary, collapsed
-and omitted patches are labelled. Reviews are limited to 3,000 files, 8 MiB of
-patches and 100,000 lines per file. The panel reports an error if it cannot
-verify the file count.
+MR and PR review reads a snapshot of the patches supplied by the forge. It never
+checks out a branch or reads the local working copy for missing context. Use
+`Tab` to switch panes. Use `v`, `c` and `p` on source lines in the patch to select
+lines, write a comment, or send a reference to an agent. The reference uses a
+commit permalink when available, or the request URL with the file, side and line
+range when the forge cannot identify that revision. Reopen the review to get
+updated patches. Binary, collapsed and omitted patches are labelled. Reviews
+are limited to 3,000 files, 8 MiB of patches and 100,000 lines per file. The panel
+reports an error if it cannot verify the file count.
 
 The panel uses authenticated, read-only `gh api` or `glab api` requests. It
 queries the branch in the background on opening, changing worktree, branch or
